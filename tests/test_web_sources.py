@@ -344,6 +344,33 @@ async def test_the_page_saves_the_sequence_settings_and_the_source_uses_them(pag
     assert (seq.mode, seq.timeout_s, seq.block_auto_rebirth) == ("keep_all", 2.0, True)
 
 
+async def test_the_page_refuses_strict_passive_settings_the_source_cant_use(page, started):
+    http, path, bridge = page
+    before, sp = path.read_text(), dict(running(bridge, "sp"))
+    for extra in [{"sequence_handling": "strict_passiv"}, {"sequence_handling": "strict_passive", "passive_hold_seconds": 0},
+                  {"sequence_handling": "strict_passive", "passive_hold_seconds": -5},
+                  {"sequence_handling": "strict_passive", "passive_hold_seconds": "soon"},
+                  {"sequence_handling": "strict_passive", "passive_hold_seconds": True}]:
+        async with http.put("/api/sources/sp", json={"name": "sp", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883",
+                                                     "enabled": True, **extra}) as r:
+            assert r.status == 400, (extra, await r.text())
+    assert path.read_text() == before and running(bridge, "sp") == sp
+
+
+@pytest.mark.parametrize("block", [True, False])
+async def test_the_page_saves_strict_passive_and_the_source_uses_it(page, started, block):
+    http, path, bridge = page
+    async with http.put("/api/sources/sp", json={"name": "sp", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883",
+                                                 "enabled": True, "sequence_handling": "strict_passive",
+                                                 "passive_hold_seconds": "45", "block_auto_rebirth": block}) as r:
+        assert r.status == 200, await r.text()
+    saved = next(x for x in yaml.safe_load(path.read_text())["sources"] if x["name"] == "sp")
+    assert (saved["sequence_handling"], saved["passive_hold_seconds"], saved["block_auto_rebirth"]) == ("strict_passive", 45, block)
+    used = bridge.clients["sp"].config
+    seq = SparkplugClient("sp", "mqtt://localhost:1883", used, on_record=lambda r: None).sequencer
+    assert (seq.mode, seq.hold_s) == ("strict_passive", 45.0)
+
+
 async def test_a_source_that_fails_to_start_with_its_new_settings_runs_on_with_the_old(page, started, monkeypatch):
     http, path, bridge = page
     factory = core_bridge.create_protocol_client

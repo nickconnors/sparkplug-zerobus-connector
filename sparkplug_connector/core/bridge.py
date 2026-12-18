@@ -31,8 +31,11 @@ from sparkplug_connector.sparkplug import raw_row
 from sparkplug_connector.sparkplug.diagnostics import REFRESH_S, Diagnostics, Tracker
 from sparkplug_connector.sparkplug.edge_node_schemas import BirthNotifier, DatabricksSql, nbirth_procedures, quoted_table
 from sparkplug_connector.sparkplug.host import HostState, HostSupervisor
+from sparkplug_connector.sparkplug.sequencer import PASSIVE_COUNTERS
 
 logger = logging.getLogger(__name__)
+PASSIVE_HEALTH = ('passive_hold_seconds', 'edge_nodes_keeping', 'edge_nodes_strict', 'edge_nodes_holding',
+                  *PASSIVE_COUNTERS)
 
 HEALTHY_SESSION_S = 60.0   # a source connection that lasted this long starts its reconnect backoff again
 NBIRTH_SOURCES_KEPT = 10000   # NBIRTH msg_ids remembered with their source, for the NBIRTH callers (_owns_nbirth)
@@ -839,6 +842,8 @@ class Bridge:
                 'rebirth_refused': s['rebirth_refused'], 'block_auto_rebirth': s['block_auto_rebirth'],
                 'duplicate_aliases': s['duplicate_aliases'], 'sequence_errors': s['sequence_errors'],
             }
+            # strict_passive: the hold limit, the edge nodes keeping / strict / holding, what was held and what became of it
+            h.update({k: s[k] for k in PASSIVE_HEALTH if k in s})
             mqtt_error = self.mqtt_errors.get(name) or {}
             h.update({'mqtt_last_error': mqtt_error.get('message'), 'mqtt_failing_since': iso(mqtt_error.get('since')),
                       'mqtt_last_error_at': iso(mqtt_error.get('at'))})
@@ -876,6 +881,8 @@ class Bridge:
             nodes = client.edge_nodes()
             for n in nodes:
                 n['since_iso'] = _iso_ms(n['since'])
+                if 'holding_since' in n:
+                    n['holding_since_iso'] = _iso_ms(n['holding_since'])
                 for d in n['devices']:
                     d['since_iso'] = _iso_ms(d['since'])
             out[name] = nodes

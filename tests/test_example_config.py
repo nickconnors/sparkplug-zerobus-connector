@@ -59,6 +59,19 @@ def test_the_example_has_one_sparkplug_source_off_and_no_workspace_values_or_sec
     assert hosts and all("<" in h for h in hosts), hosts   # placeholders only, no real workspace
 
 
+def test_the_example_documents_the_sequence_settings_with_their_defaults():
+    """strict, 5000 ms, no block; the strict_passive hold limit (30 s) next to them, read the same by the source."""
+    from sparkplug_connector.protocols.sparkplug_client import SparkplugClient
+
+    source = ConfigLoader(config_path=EXAMPLE).load_raw()["sources"][0]
+    assert (source["sequence_handling"], source["sequence_reordering_timeout"], source["block_auto_rebirth"],
+            source["passive_hold_seconds"]) == ("strict", 5000, False, 30)
+    assert "strict_passive" in EXAMPLE.read_text()
+    seq = SparkplugClient("s", "mqtt://localhost:1883", {**source, "sequence_handling": "strict_passive"},
+                          on_record=lambda r: None).sequencer
+    assert (seq.mode, seq.hold_s, seq.timeout_s) == ("strict_passive", 30.0, 5.0)
+
+
 async def test_the_example_starts_no_source_and_opens_no_table(monkeypatch, tmp_path, started):  # noqa: F811
     bridge = core_bridge.Bridge(example(monkeypatch, tmp_path))
     await bridge.start()

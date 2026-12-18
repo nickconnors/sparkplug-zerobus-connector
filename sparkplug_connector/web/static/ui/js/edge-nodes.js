@@ -1,5 +1,6 @@
 // Edge nodes page: /api/sparkplug/edge-nodes per running source (refreshed every 5 s), a filter, and rebirth
-// requests (POST /api/sources/<source>/rebirth).
+// requests (POST /api/sources/<source>/rebirth). A strict_passive source also shows each edge node's rows: keeping (no
+// NBIRTH since the start: online state unknown), strict, or holding since when.
 document.addEventListener('alpine:init', () => {
   'use strict';
   const Alpine = window.Alpine;
@@ -34,14 +35,25 @@ document.addEventListener('alpine:init', () => {
       return names.some((x) => String(x).toLowerCase().includes(q));
     },
 
+    rowsText(n) {
+      if (n.sequence_state === 'keeping') return 'kept (no NBIRTH yet)';
+      if (n.sequence_state === 'holding') return n.held + ' held since ' + window.fmt.dateTime(n.holding_since);
+      return n.sequence_state || '–';
+    },
+
     get groups() {
       return Object.keys(this.data || {}).sort().map((source) => ({
         source,
+        passive: (this.data[source] || []).some((n) => n.sequence_state),
         nodes: (this.data[source] || []).filter((n) => this.matches(n)).map((n) => ({
           key: source + '/' + n.group_id + '/' + n.edge_node_id,
           group_id: n.group_id,
           edge_node_id: n.edge_node_id,
           online: !!n.online,
+          unknown: n.online === null || n.online === undefined,
+          stateText: n.online === null || n.online === undefined ? 'Unknown' : (n.online ? 'Online' : 'Offline'),
+          rows: this.rowsText(n),
+          holding: n.sequence_state === 'holding',
           sinceText: window.fmt.dateTime(n.since),
           ago: window.fmt.ago(n.since),
           changedBy: n.changed_by || '–',
@@ -49,7 +61,9 @@ document.addEventListener('alpine:init', () => {
           devices: (n.devices || []).map((d) => ({
             device_id: d.device_id,
             online: !!d.online,
-            title: (d.online ? 'online' : 'offline') + ' since ' + window.fmt.dateTime(d.since) + (d.changed_by ? ' (' + d.changed_by + ')' : ''),
+            unknown: d.online === null || d.online === undefined,
+            title: d.online === null || d.online === undefined ? 'state unknown (no NBIRTH yet)'
+              : (d.online ? 'online' : 'offline') + ' since ' + window.fmt.dateTime(d.since) + (d.changed_by ? ' (' + d.changed_by + ')' : ''),
           })),
         })),
       }));

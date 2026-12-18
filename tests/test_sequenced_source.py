@@ -351,3 +351,132 @@ async def test_the_health_shows_the_sequencing(broker):
         assert (h["rebirth_requests_not_sent_refused"], h["block_auto_rebirth"], h["sequence_errors"]) == (0, False, 0)
     finally:
         await bridge.stop()
+
+
+# ----------------------------------------------------------------------------- strict_passive (another host asks)
+
+PASSIVE = {"sequence_handling": "strict_passive", "passive_hold_seconds": 0.6}
+
+
+async def test_strict_passive_keeps_a_node_publishing_at_its_start_and_sends_no_ncmd(broker):
+    endpoint, port = broker
+    rows: list = []
+    client = source(endpoint, rows, **PASSIVE)
+    task = await running(client)
+    try:
+        async with Edge(port) as edge:
+            await edge.publish([(DEVICE.format("DDATA"), msg(40)), (DEVICE.format("DDATA"), msg(42))])
+            await wait_for(lambda: len(rows) == 2, 5)
+            await asyncio.sleep(1.0)
+            assert not edge.ncmds and client.stats()["rows_kept_before_nbirth"] == 2
+            assert client.edge_nodes()[0]["sequence_state"] == "keeping"
+    finally:
+        await stopped(client, task)
+
+
+async def test_strict_passive_writes_a_gap_only_it_saw_after_the_limit(broker):
+    endpoint, port = broker
+    rows: list = []
+    client = source(endpoint, rows, **PASSIVE)
+    task = await running(client)
+    try:
+        async with Edge(port) as edge:
+            await edge.publish(session(2, 4))                       # seq 3 lost on the way to this connector only
+            await wait_for(lambda: client.stats()["edge_nodes_holding"] == 1, 5)
+            assert [r.message_type for r in rows] == ["NBIRTH", "DBIRTH", "DDATA"]
+            await wait_for(lambda: len(rows) == 4, 5)               # the limit: written
+            assert not edge.ncmds
+        s = client.stats()
+        assert (s["held_written_after_limit"], s["messages_dropped"], s["rebirth_requests_blocked"]) == (1, 0, 1)
+    finally:
+        await stopped(client, task)
+
+
+async def test_strict_passive_drops_the_held_at_the_other_hosts_nbirth(broker):
+    endpoint, port = broker
+    rows: list = []
+    client = source(endpoint, rows, **{**PASSIVE, "passive_hold_seconds": 30})
+    task = await running(client)
+    try:
+        async with Edge(port) as edge:
+            await edge.publish(session(2, 4))
+            await wait_for(lambda: client.stats()["edge_nodes_holding"] == 1, 5)
+            await edge.publish(session())                           # the edge answers the other host's NCMD
+            await wait_for(lambda: len(rows) == 5, 5)
+            assert not edge.ncmds
+        assert [r.message_type for r in rows] == ["NBIRTH", "DBIRTH", "DDATA", "NBIRTH", "DBIRTH"]
+        assert client.stats()["held_dropped_at_nbirth"] == 1
+    finally:
+        await stopped(client, task)
+
+
+async def test_strict_passive_writes_what_it_holds_when_the_source_stops(broker):
+    endpoint, port = broker
+    rows: list = []
+    client = source(endpoint, rows, **{**PASSIVE, "passive_hold_seconds": 30})
+    task = await running(client)
+    async with Edge(port) as edge:
+        await edge.publish(session(2, 4))
+        await wait_for(lambda: client.stats()["messages_held"] == 1, 5)
+    await stopped(client, task)
+    assert len(rows) == 4 and client.stats()["held_written_at_stop"] == 1
+
+
+def test_strict_passive_warns_at_start_that_another_host_must_ask_for_rebirths(caplog):
+    with caplog.at_level(logging.WARNING):
+        source("mqtt://127.0.0.1:1883", [], **PASSIVE)
+    assert "strict_passive" in caplog.text and "another Sparkplug host application" in caplog.text
+
+
+@pytest.mark.parametrize("block", [True, False])
+def test_strict_passive_takes_either_block_auto_rebirth(block):
+    client = source("mqtt://127.0.0.1:1883", [], block_auto_rebirth=block, **PASSIVE)
+    assert client.sequencer.mode == "strict_passive" and client.sequencer.block_auto_rebirth
+
+
+def test_the_hold_limit_setting():
+    assert source("mqtt://127.0.0.1:1883", [], sequence_handling="strict_passive").sequencer.hold_s == 30.0
+    assert source("mqtt://127.0.0.1:1883", [], sequence_handling="strict_passive",
+                  passive_hold_seconds="").sequencer.hold_s == 30.0
+    assert source("mqtt://127.0.0.1:1883", [], sequence_handling="strict_passive",
+                  passive_hold_seconds="12.5").sequencer.hold_s == 12.5
+    for bad in (0, -1, "soon"):
+        with pytest.raises(ValueError):
+            source("mqtt://127.0.0.1:1883", [], sequence_handling="strict_passive", passive_hold_seconds=bad)
+
+
+def test_a_refused_ncmd_doesnt_switch_strict_passive_to_keep_all():
+    """Only the operator's NCMD can be refused: no more NCMDs, but the rows stay strict_passive's."""
+    client = source("mqtt://127.0.0.1:1883", [], **PASSIVE)
+    for strike in (1, 2):
+        client._ncmd_at = time.monotonic()
+        client._connection_lost()
+    assert client.rebirth_refused and client.sequence_handling == "strict_passive"
+    assert client.sequencer.mode == "strict_passive"
+
+
+async def test_the_health_and_the_edge_nodes_show_strict_passive(broker):
+    endpoint, port = broker
+    bridge = Bridge({"sources": [{"name": "chariot", "protocol": "sparkplug", "endpoint": endpoint, "client_id": "passive-health",
+                                  "sequence_reordering_timeout": 300, "sequence_handling": "strict_passive",
+                                  "passive_hold_seconds": 30}],
+                     "zerobus": {"enabled": False}, "backpressure": {}})
+    await bridge.start()
+    try:
+        await wait_for(lambda: "chariot" in bridge.clients and bridge.clients["chariot"].subscribed.is_set())
+        async with Edge(port) as edge:
+            await edge.publish(session(2, 4))
+            await wait_for(lambda: bridge.sparkplug_health()["chariot"]["edge_nodes_holding"] == 1, 5)
+            await edge.publish([(DEVICE.replace(EDGE, "Line B").format("DDATA"), msg(9))])
+            await wait_for(lambda: bridge.sparkplug_health()["chariot"]["rows_kept_before_nbirth"] == 1, 5)
+        h = bridge.sparkplug_health()["chariot"]
+        assert (h["sequence_handling"], h["passive_hold_seconds"], h["messages_held"]) == ("strict_passive", 30.0, 1)
+        assert (h["edge_nodes_keeping"], h["edge_nodes_strict"], h["edge_nodes_holding"]) == (1, 0, 1)
+        assert (h["holds_started"], h["held_dropped_at_nbirth"], h["held_written_after_limit"]) == (1, 0, 0)
+        assert (h["rebirth_requests_sent"], h["rebirth_requests_blocked"]) == (0, 1)
+        nodes = {n["edge_node_id"]: n for n in bridge.sparkplug_edge_nodes()["chariot"]}
+        assert (nodes["Line A"]["sequence_state"], nodes["Line A"]["held"]) == ("holding", 1)
+        assert nodes["Line A"]["holding_since_iso"].endswith("Z")
+        assert (nodes["Line B"]["sequence_state"], nodes["Line B"]["online"], nodes["Line B"]["since_iso"][-1]) == ("keeping", None, "Z")
+    finally:
+        await bridge.stop()

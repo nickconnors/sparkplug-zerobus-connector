@@ -105,10 +105,13 @@ sources:
   online_after_seconds: 30
   # Rows and rebirth requests (sparkplug_connector/sparkplug/README.md):
   sequence_handling: strict        # strict: messages in seq order, an edge node's dropped after a gap until its
-                                   # rebirth; keep_all: a row for every message
-  sequence_reordering_timeout: 5000  # ms to wait for a missing seq
+                                   # rebirth; keep_all: a row for every message; strict_passive: strict next to another
+                                   # host application that requests the rebirths (none sent from here; see the README)
+  sequence_reordering_timeout: 5000  # ms to wait for a missing seq (strict_passive: the other host's value)
   block_auto_rebirth: false        # false: rebirth requests (NCMD), the MQTT user needs publish on spBv1.0/+/NCMD/+;
-                                   # true (no requests) only with keep_all
+                                   # true (no requests) only with keep_all (strict_passive sends none anyway)
+  passive_hold_seconds: 30         # strict_passive only: how long an edge node's messages wait after a gap for the
+                                   # other host's NBIRTH (dropped if it comes, as that host did; written if not)
   edge_node_schemas:
     enabled: false
     warehouse_id: ''

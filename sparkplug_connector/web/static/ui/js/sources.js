@@ -12,7 +12,7 @@ document.addEventListener('alpine:init', () => {
       name: '', endpoint: '', username: '', password_env: '', client_id: '', keepalive: '', topics: ['spBv1.0/#'],
       target_table: '', ca_cert_path: '', client_cert_path: '', client_key_path: '', check_hostname: true,
       primary_host_id: '', state_format: 'v3', offline_after_seconds: '', online_after_seconds: '',
-      sequence_handling: 'strict', sequence_reordering_timeout: '', block_auto_rebirth: false,
+      sequence_handling: 'strict', sequence_reordering_timeout: '', block_auto_rebirth: false, passive_hold_seconds: '',
       nbirth_enabled: false, warehouse_id: '', procedures: '', schema_prefix: '', check_views: true, enabled: true,
     };
   }
@@ -152,7 +152,7 @@ document.addEventListener('alpine:init', () => {
       const f = blank();
       f.password_env = text(source.password_env);
       ['name', 'endpoint', 'username', 'client_id', 'keepalive', 'target_table', 'primary_host_id',
-        'offline_after_seconds', 'online_after_seconds', 'sequence_reordering_timeout']
+        'offline_after_seconds', 'online_after_seconds', 'sequence_reordering_timeout', 'passive_hold_seconds']
         .forEach((k) => { f[k] = text(source[k]); });
       f.state_format = text(source.state_format) || 'v3';
       f.sequence_handling = text(source.sequence_handling) || 'strict';
@@ -192,7 +192,7 @@ document.addEventListener('alpine:init', () => {
         target_table: f.target_table.trim(), primary_host_id: f.primary_host_id.trim(), state_format: f.state_format,
         offline_after_seconds: num(f.offline_after_seconds), online_after_seconds: num(f.online_after_seconds),
         sequence_handling: f.sequence_handling, sequence_reordering_timeout: num(f.sequence_reordering_timeout),
-        block_auto_rebirth: f.block_auto_rebirth, enabled: f.enabled,
+        block_auto_rebirth: f.block_auto_rebirth, passive_hold_seconds: num(f.passive_hold_seconds), enabled: f.enabled,
       };
       if (!this.editing) {
         Object.keys(body).forEach((k) => { if (body[k] === '') delete body[k]; });

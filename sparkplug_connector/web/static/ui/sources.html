@@ -175,6 +175,7 @@
               <select id="s-seq" x-model="form.sequence_handling">
                 <option value="strict">strict: in seq order, drops until a rebirth</option>
                 <option value="keep_all">keep_all: a row for every message</option>
+                <option value="strict_passive">strict_passive: strict, another host asks for the rebirths</option>
               </select>
             </div>
             <div>
@@ -183,7 +184,19 @@
             </div>
             <div>
               <label class="switch"><input type="checkbox" role="switch" x-model="form.block_auto_rebirth"> Block automatic rebirth requests</label>
-              <small class="muted">Only with keep_all: strict needs the rebirths.</small>
+              <small class="muted">With keep_all (strict needs the rebirths); strict_passive sends none anyway.</small>
+            </div>
+          </div>
+          <div class="grid3" x-show="form.sequence_handling === 'strict_passive'">
+            <div>
+              <label for="s-hold">Hold limit (s)</label>
+              <input id="s-hold" type="number" min="1" step="any" x-model="form.passive_hold_seconds" placeholder="30">
+            </div>
+            <div class="span2">
+              <small class="muted">strict_passive: for a connector next to another Sparkplug host application that
+                requests the rebirths (same reordering timeout as that host). After a gap an edge node's messages wait
+                this long for that host's NBIRTH: dropped if it comes (as that host did), written if not. Edge nodes
+                not born since the start get a row for every message until their NBIRTH.</small>
             </div>
           </div>
         </fieldset>

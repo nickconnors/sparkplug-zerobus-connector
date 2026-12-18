@@ -17,7 +17,9 @@
 <main x-data="edgeNodesPage">
   <div class="page-head">
     <p>Each edge node and device the running sources have seen, online or offline and since when (births bring them
-      online, deaths take them offline). <strong>Request rebirth</strong> sends the edge node an NCMD.</p>
+      online, deaths take them offline). <strong>Request rebirth</strong> sends the edge node an NCMD. A
+      <em>strict_passive</em> source also shows its rows: kept (no NBIRTH since the start), strict, or held for another
+      host's NBIRTH.</p>
   </div>
   <div class="toolbar">
     <input type="search" x-model="search" placeholder="Filter by group, edge node or device" aria-label="Filter">
@@ -30,20 +32,22 @@
       <header><h2 x-text="group.source"></h2></header>
       <div class="table-wrap" x-show="group.nodes.length > 0">
         <table>
-          <thead><tr><th>Group</th><th>Edge node</th><th>State</th><th>Since</th><th>Changed by</th><th>bdSeq</th><th>Devices</th>
+          <thead><tr><th>Group</th><th>Edge node</th><th>State</th><th>Since</th><th>Changed by</th><th>bdSeq</th>
+            <th x-show="group.passive">Rows</th><th>Devices</th>
             <th class="actions"><span class="sr-only">Actions</span></th></tr></thead>
           <tbody>
             <template x-for="n in group.nodes" :key="n.key">
               <tr>
                 <td x-text="n.group_id"></td>
                 <td><strong x-text="n.edge_node_id"></strong></td>
-                <td class="nowrap"><span class="dot" :class="n.online ? 'dot-ok' : 'dot-err'"></span><span x-text="n.online ? 'Online' : 'Offline'"></span></td>
+                <td class="nowrap"><span class="dot" :class="n.unknown ? 'dot-off' : (n.online ? 'dot-ok' : 'dot-err')"></span><span x-text="n.stateText"></span></td>
                 <td class="nowrap"><span x-text="n.sinceText"></span> <small class="muted" x-text="n.ago"></small></td>
                 <td x-text="n.changedBy"></td>
                 <td x-text="n.bdseq"></td>
+                <td x-show="group.passive" class="nowrap" :class="n.holding ? 'warn-text' : ''" x-text="n.rows"></td>
                 <td>
                   <template x-for="d in n.devices" :key="d.device_id">
-                    <span class="tag" :title="d.title"><span class="dot" :class="d.online ? 'dot-ok' : 'dot-err'"></span><span x-text="d.device_id"></span></span>
+                    <span class="tag" :title="d.title"><span class="dot" :class="d.unknown ? 'dot-off' : (d.online ? 'dot-ok' : 'dot-err')"></span><span x-text="d.device_id"></span></span>
                   </template>
                   <span class="muted" x-show="n.devices.length === 0">—</span>
                 </td>

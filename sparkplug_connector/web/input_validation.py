@@ -307,7 +307,7 @@ def validate_source_config(config: Dict[str, Any]) -> Dict[str, Any]:
     # Validate optional fields (sparkplug/README.md)
     optional_fields = ['enabled', 'target_table', 'client_id', 'primary_host_id', 'state_format',
                        'offline_after_seconds', 'online_after_seconds', 'edge_node_schemas',
-                       'sequence_handling', 'sequence_reordering_timeout', 'block_auto_rebirth',
+                       'sequence_handling', 'sequence_reordering_timeout', 'block_auto_rebirth', 'passive_hold_seconds',
                        'username', 'password', 'keepalive', 'topics', 'security']
 
     for field in optional_fields:
@@ -387,8 +387,8 @@ def validate_source_config(config: Dict[str, Any]) -> Dict[str, Any]:
 
     # Rows and rebirth requests (sparkplug/sequencer.py)
     handling = str(validated.get('sequence_handling') or '').strip().lower()
-    if handling and handling not in ('strict', 'keep_all'):
-        raise ValidationError(f"Sequence handling: strict or keep_all, not {validated['sequence_handling']!r}")
+    if handling and handling not in ('strict', 'keep_all', 'strict_passive'):
+        raise ValidationError(f"Sequence handling: strict, keep_all or strict_passive, not {validated['sequence_handling']!r}")
     timeout = validated.get('sequence_reordering_timeout')
     if timeout is not None and timeout != '':
         try:
@@ -401,8 +401,17 @@ def validate_source_config(config: Dict[str, Any]) -> Dict[str, Any]:
     if 'block_auto_rebirth' in validated and not isinstance(validated['block_auto_rebirth'], bool):
         raise ValidationError(f"block_auto_rebirth: true or false, not {validated['block_auto_rebirth']!r}")
     if validated.get('block_auto_rebirth') is True and handling in ('', 'strict'):
-        raise ValidationError("Block auto rebirth needs Rows: keep_all (strict drops an edge node's messages after a "
-                              "gap until its rebirth)")
+        raise ValidationError("Block auto rebirth needs Rows: keep_all or strict_passive (strict drops an edge node's "
+                              "messages after a gap until its rebirth)")
+    hold = validated.get('passive_hold_seconds')
+    if hold is not None and hold != '':
+        try:
+            seconds = float(str(hold).strip()) if not isinstance(hold, bool) else -1.0
+        except ValueError:
+            seconds = -1.0
+        if not seconds > 0 or seconds != seconds or seconds == float('inf'):
+            raise ValidationError(f"passive_hold_seconds: a number of seconds, more than 0 (not {hold!r})")
+        validated['passive_hold_seconds'] = int(seconds) if seconds.is_integer() else seconds
 
     # Log validation success
     logger.info(

@@ -147,6 +147,43 @@ async def test_edge_nodes_and_a_rebirth_request(tab):
     assert bridge.clients["sp"].rebirths == [("Plant1", "Line A")] and t.errors == []
 
 
+async def test_strict_passive_is_chosen_with_its_hold_limit_in_the_dialog(tab):
+    t, path, _ = tab
+    await t.goto("/sources.html")
+    await t.click("text=Add source")
+    await t.fill("#s-name", "passive")
+    await t.fill("#s-endpoint", "mqtt://broker.example:1883")
+    assert not await t.locator("#s-hold").is_visible()                       # only for strict_passive
+    await t.select_option("#s-seq", "strict_passive")
+    await t.locator("#s-hold").wait_for(state="visible")
+    await t.fill("#s-hold", "45")
+    await t.click("dialog[open] footer >> text=Save")
+    await t.wait_for_selector("td >> text=passive")
+    s = saved(path)["passive"]
+    assert (s["sequence_handling"], s["passive_hold_seconds"]) == ("strict_passive", 45) and t.errors == []
+    row = t.locator("tr", has=t.locator("text=passive"))
+    await row.locator("button[aria-label='Edit source']").click()
+    assert await t.input_value("#s-seq") == "strict_passive" and await t.input_value("#s-hold") == "45"
+
+
+async def test_edge_nodes_of_a_strict_passive_source_show_their_rows(tab):
+    t, _, bridge = tab
+    bridge.clients["sp"].nodes = [
+        {"group_id": "Plant1", "edge_node_id": "Line A", "online": False, "since": 1790696925611,
+         "changed_by": "reorder timeout", "bdseq": 3, "devices": [], "sequence_state": "holding",
+         "holding_since": 1790696925611, "held": 12},
+        {"group_id": "Plant1", "edge_node_id": "Line B", "online": None, "since": 1790696925000, "changed_by": None,
+         "bdseq": None, "devices": [{"device_id": "Press", "online": None, "since": None, "changed_by": None}],
+         "sequence_state": "keeping", "holding_since": None, "held": 0}]
+    await t.goto("/edge-nodes.html")
+    await t.wait_for_selector("td >> text=Line B")
+    assert await t.locator("th:visible", has_text="Rows").count() == 1         # the other source has no edge nodes
+    assert await t.locator("td >> text=kept (no NBIRTH yet)").count() == 1
+    assert await t.locator("td >> text=Unknown").count() == 1
+    assert "12 held since" in await t.locator("td.warn-text").inner_text()
+    assert t.errors == []
+
+
 @pytest.mark.parametrize("is_set", [False, True])
 async def test_the_zerobus_page_calls_out_the_secrets_variable(tab, monkeypatch, is_set):
     t, path, _ = tab
