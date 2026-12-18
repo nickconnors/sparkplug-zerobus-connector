@@ -48,8 +48,9 @@ class Run:
         return [_label(r) for r in rows]
 
     def tick(self, at):
+        """The timer; rows it releases (strict_passive's limit) are written too."""
         self.now = at
-        self.s.tick(at)
+        self.rows += self.s.tick(at)
 
     def labels(self):
         return [_label(r) for r in self.rows]

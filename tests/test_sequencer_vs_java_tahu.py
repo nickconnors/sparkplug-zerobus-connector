@@ -16,7 +16,7 @@ from hypothesis import strategies as st
 
 from sparkplug_connector.sparkplug import sparkplug_b_pb2 as pb
 from sparkplug_connector.sparkplug.raw_row import convert
-from sparkplug_connector.sparkplug.sequencer import Sequencer, rebirth_topic
+from sparkplug_connector.sparkplug.sequencer import STRICT_PASSIVE, Sequencer, rebirth_topic
 
 TS = 1790696925611
 
@@ -32,13 +32,13 @@ def tahu(java_tahu):
 class Both:
     """Tahu's host and the sequencer side by side, in a group of their own (Tahu's state is global)."""
 
-    def __init__(self, tahu, timeout_ms=None):
+    def __init__(self, tahu, timeout_ms=None, **settings):
         self.group = f"G{uuid.uuid4().hex[:10]}"
         self.host = tahu.TahuHost(timeout_ms)
         self.t0 = time.monotonic()                  # Tahu's timer started: it ticks at t0 + 1 s, + 2 s, ...
         self.requests: list[str] = []
         self.seq = Sequencer(reorder_timeout_ms=timeout_ms or 5000,
-                             request_rebirth=lambda g, e: self.requests.append(rebirth_topic(g, e)))
+                             request_rebirth=lambda g, e: self.requests.append(rebirth_topic(g, e)), **settings)
         self.rows: list[tuple[str, str]] = []
         self.ticks = 0
 
@@ -64,7 +64,10 @@ class Both:
         self.host.drain()
         self.host.close()
         assert self.rows == self.host.rows
-        assert sorted(self.requests) == sorted(self.host.requests)   # one tick's requests come in Tahu's hash order
+        if self.seq.mode == STRICT_PASSIVE:         # never sent; decided as Tahu sends them
+            assert not self.requests and self.seq.stats()["rebirth_requests"] == len(self.host.requests)
+        else:
+            assert sorted(self.requests) == sorted(self.host.requests)   # one tick's requests come in Tahu's hash order
 
 
 def msg(seq=None, bdseq=None, ts=None, metrics=()):
@@ -209,3 +212,37 @@ def test_random_sequences_like_tahu(tahu, messages):
     for kind, edge, device, payload in messages:
         both.send(kind, edge, device, payload)
     both.compare()
+
+
+# ----------------------------------------------------------------------------- strict_passive once born
+
+PASSIVE = {"sequence_handling": STRICT_PASSIVE, "passive_hold_seconds": 600}
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+@given(sequences())
+def test_random_sequences_strict_passive_like_tahu_once_born(tahu, messages):
+    """strict_passive from each edge node's NBIRTH on, before any limit: Tahu's rows (what it holds = Tahu's drops),
+    and Tahu's requests decided, none sent."""
+    both = Both(tahu, **PASSIVE)
+    for edge in ("E1", "E2"):
+        both.send("NBIRTH", edge, None, msg(0, 0, TS - 10))
+    for kind, edge, device, payload in messages:
+        both.send(kind, edge, device, payload)
+    both.compare()
+
+
+def test_a_gap_both_hosts_see_times_out_like_tahu_in_strict_passive(tahu):
+    """The other host (here Tahu) asks; the NBIRTH comes within the limit: Tahu's rows."""
+    both = Both(tahu, timeout_ms=200, **PASSIVE)
+    both.wait_until(0.1)
+    for kind, seq in [("NBIRTH", 0), ("DBIRTH", 1), ("DDATA", 2), ("DDATA", 4)]:
+        both.send(kind, "E1", "D1", msg(seq, 0 if kind == "NBIRTH" else None))
+    both.wait_until(1.5)                            # timed out at 1 s: Tahu drops and asks; strict_passive holds
+    both.send("DDATA", "E1", "D1", msg(5))
+    both.send("NDATA", "E1", None, msg(0))
+    both.wait_until(2.5)
+    for kind, seq in [("NBIRTH", 0), ("DBIRTH", 1), ("DDATA", 2)]:
+        both.send(kind, "E1", "D1", msg(seq, 0 if kind == "NBIRTH" else None))
+    both.compare()
+    assert len(both.rows) == 6 and both.seq.stats()["held_dropped_at_nbirth"] == 3

@@ -37,6 +37,20 @@ A port of the decisions of Tahu 1.0.21's host library (the classes above), quirk
 counted drops. Strict needs rebirth requests (only a rebirth ends an edge node's drops), so a source that can't send
 them runs ``keep_all`` (``keep_all_from_now``). No I/O: ``now`` (monotonic seconds) is passed in, and the rebirth
 requests go to a callback.
+
+``strict_passive``: strict for a connector next to another host application that asks for the rebirths (this one sends
+no automatic request; the decisions run and are counted as blocked). Per edge node:
+
+- **keeping**, from the start until the edge node's first NBIRTH (or NDEATH): every message gets its row at once (the
+  other host knows the edge node); only what every host drops is dropped (no ``seq``, an NDEATH without ``bdSeq``).
+- **strict** from an NBIRTH on, exactly as ``strict``.
+- **holding** where strict would drop and ask for a rebirth (the reorder timeout; NDATA or DDATA from an offline edge
+  node; DDATA from an unknown device): strict runs on unchanged, but what it drops for the edge node is held. An
+  NBIRTH strict accepts (the other host saw the gap too and asked), or an NDEATH with the NBIRTH's ``bdSeq`` (the edge
+  is gone: it can't answer a request), drops them as strict did; ``passive_hold_seconds`` without either (only this
+  connector saw it) writes them, in arrival order, and the edge node goes on strict from the last one. A reorder
+  timeout drops as strict what arrived before the edge node's NDEATH. At most ``HOLD_MAX_MESSAGES`` per edge node
+  (then written as at the limit); everything held is written when the source stops.
 """
 from __future__ import annotations
 
@@ -53,9 +67,11 @@ from sparkplug_connector.sparkplug.tahu_json import METRIC_TYPE_CODES, MetricTyp
 
 logger = logging.getLogger(__name__)
 
-STRICT, KEEP_ALL = "strict", "keep_all"
-MODES = (STRICT, KEEP_ALL)
+STRICT, KEEP_ALL, STRICT_PASSIVE = "strict", "keep_all", "strict_passive"
+MODES = (STRICT, KEEP_ALL, STRICT_PASSIVE)
 DEFAULT_REORDER_TIMEOUT_MS = 5000      # sequence_reordering_timeout
+DEFAULT_PASSIVE_HOLD_S = 30.0          # passive_hold_seconds: how long strict_passive waits for the other host's NBIRTH
+HOLD_MAX_MESSAGES = 5000               # strict_passive: held messages per edge node at most (then written)
 TICK_S = 1.0                           # SequenceReorderManager's timer
 REBIRTH_LIMIT_S = 5.0                  # TahuPayloadHandler: one rebirth request per edge node per 5 s
 _TEMPLATE = METRIC_TYPE_CODES["Template"]
@@ -65,6 +81,10 @@ _BDSEQ_TYPES = frozenset({"Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", 
 REASONS = ("gap_timeout", "pruned_at_nbirth", "replaced_seq", "no_seq", "unknown_node", "node_offline",
            "unknown_device", "device_offline", "no_bdseq", "bdseq_mismatch", "seq_check", "invalid_birth",
            "undecodable", "shutdown")
+# strict_passive: dropped whatever the edge node's state (never held)
+_ALWAYS_DROPPED = frozenset({"no_seq", "no_bdseq", "invalid_birth", "undecodable", "shutdown"})
+PASSIVE_COUNTERS = ("rows_kept_before_nbirth", "holds_started", "held_dropped_at_nbirth", "held_dropped_at_ndeath",
+                    "held_written_after_limit", "held_written_at_cap", "held_written_at_stop")
 
 
 def rebirth_payload(timestamp_ms: int) -> bytes:
@@ -110,6 +130,15 @@ class _Node:
         self.device_since[device] = (ms, by)
 
 
+class _Hold:
+    """strict_passive: an edge node holding what strict drops, since when (monotonic s, epoch ms), with strict's reasons."""
+    __slots__ = ("since", "since_ms", "items")
+
+    def __init__(self, now: float, ms: int):
+        self.since, self.since_ms = now, ms
+        self.items: list[tuple[Outcome, str]] = []
+
+
 class _MetricMap:
     """One edge node's or device's MetricMap in HostApplicationMetricMap: its births' aliases and types."""
     __slots__ = ("alias_to_name", "types")
@@ -124,14 +153,20 @@ class Sequencer:
 
     def __init__(self, sequence_handling: str = STRICT, reorder_timeout_ms: int = DEFAULT_REORDER_TIMEOUT_MS,
                  block_auto_rebirth: bool = False, request_rebirth: Callable[[str, str], None] | None = None,
-                 name: str = "sparkplug", clock: Callable[[], float] = time.time):
+                 name: str = "sparkplug", clock: Callable[[], float] = time.time,
+                 passive_hold_seconds: float = DEFAULT_PASSIVE_HOLD_S):
         if sequence_handling not in MODES:
-            raise ValueError(f"sequence_handling must be {' or '.join(MODES)}, not {sequence_handling!r}")
+            raise ValueError(f"sequence_handling must be {', '.join(MODES[:-1])} or {MODES[-1]}, not {sequence_handling!r}")
         if reorder_timeout_ms <= 0:
             raise ValueError(f"sequence_reordering_timeout must be a positive number of milliseconds, not {reorder_timeout_ms!r}")
+        if isinstance(passive_hold_seconds, bool) or not isinstance(passive_hold_seconds, (int, float)) \
+                or not passive_hold_seconds > 0:
+            raise ValueError(f"passive_hold_seconds must be a positive number of seconds, not {passive_hold_seconds!r}")
         self.mode = sequence_handling
         self.timeout_s = reorder_timeout_ms / 1000.0
-        self.block_auto_rebirth = block_auto_rebirth
+        self.hold_s = float(passive_hold_seconds)
+        # strict_passive never sends an automatic request: decided and counted as blocked
+        self.block_auto_rebirth = block_auto_rebirth or sequence_handling == STRICT_PASSIVE
         self._request = request_rebirth
         self._name = name
         self._clock = clock                             # the host's UTC time (seconds), for the edge node state
@@ -140,6 +175,10 @@ class Sequencer:
         self._maps: dict[tuple[str, str], dict[str | None, _MetricMap]] = {}
         self._last_request: dict[tuple[str, str], float] = {}
         self.counters: Counter[str] = Counter()
+        # strict_passive: the edge nodes keeping (first receipt ms, devices seen), holding, and their NDEATH's receipt
+        self._keeping: dict[tuple[str, str], tuple[int, set[str]]] = {}
+        self._holds: dict[tuple[str, str], _Hold] = {}
+        self._died: dict[tuple[str, str], int] = {}
 
     # ------------------------------------------------------------------ input
 
@@ -149,34 +188,74 @@ class Sequencer:
             typed = self._typed(outcome)            # with the births' types as they are now
             self._reorder(outcome, now)
             return [outcome.row if typed is None else typed[2]]
+        if self.mode == STRICT_PASSIVE:
+            t = outcome.topic
+            key = (t.group_id, t.edge_node_id)
+            if key not in self._nodes and t.message_type != "NBIRTH":
+                return self._keep(outcome, key)
+            rows = self._reorder(outcome, now)
+            if key in self._holds and self._held(key) >= HOLD_MAX_MESSAGES:
+                logger.warning("[%s] %s/%s: %d messages held: written now (at most %d per edge node)", self._name,
+                               *key, self._held(key), HOLD_MAX_MESSAGES)
+                rows += self._release(key, now, "at_cap")
+            return rows
         return self._reorder(outcome, now)
 
-    def tick(self, now: float) -> None:
-        """Once a second: an edge node whose held messages have waited the timeout loses them and asks for a rebirth."""
+    def tick(self, now: float) -> list[RawRow]:
+        """Once a second: an edge node whose held messages have waited the timeout loses them and asks for a rebirth.
+        strict_passive: the edge nodes holding for ``passive_hold_seconds`` get the held rows (returned)."""
+        rows: list[RawRow] = []
+        if self.mode == STRICT_PASSIVE:
+            for key in [k for k, h in self._holds.items() if now - h.since >= self.hold_s]:
+                logger.info("[%s] %s/%s: no NBIRTH within %g s: %d held messages written", self._name, *key,
+                            self.hold_s, self._held(key))
+                rows += self._release(key, now, "after_limit")
         for key, q in self._queues.items():
             if q.held and now - q.last_update > self.timeout_s:
-                logger.info("[%s] %s/%s: no seq %d for %.0f ms: %d held messages dropped, rebirth requested",
-                            self._name, *key, q.expected, self.timeout_s * 1000, len(q.held))
-                for held in q.held.values():
-                    self._drop(held, "gap_timeout")
+                node = self._nodes.get(key)
+                if self.mode == STRICT_PASSIVE and node is not None:
+                    died = self._died.get(key)      # what came before the edge node's NDEATH: dropped (no birth can come)
+                    after = [h for h in q.held.values() if died is None or h.row.inserted_at > died]
+                    if after:
+                        self._start_hold(key, now)
+                    logger.info("[%s] %s/%s: no seq %d for %.0f ms: %d held messages held for the NBIRTH, %d dropped "
+                                "(strict_passive: no rebirth request)", self._name, *key, q.expected,
+                                self.timeout_s * 1000, len(after), len(q.held) - len(after))
+                    for held in q.held.values():
+                        self._drop(held, "gap_timeout", hold=died is None or held.row.inserted_at > died)
+                else:
+                    logger.info("[%s] %s/%s: no seq %d for %.0f ms: %d held messages dropped, rebirth requested",
+                                self._name, *key, q.expected, self.timeout_s * 1000, len(q.held))
+                    for held in q.held.values():
+                        self._drop(held, "gap_timeout")
                 q.held.clear()
                 q.expected = 0
                 q.last_update = now
-                self._request_rebirth(key, now, self._nodes.get(key))
+                self._request_rebirth(key, now, node)
+        return rows
 
-    def close(self) -> None:
-        """The source stops: what is held is dropped (a Tahu host application loses its queue the same way)."""
+    def close(self) -> list[RawRow]:
+        """The source stops: what is held is dropped (a Tahu host application loses its queue the same way).
+        strict_passive: written (returned), each edge node's in arrival order (unsure whether the other host dropped them;
+        after a restart the edge node is keeping anyway)."""
+        if self.mode == STRICT_PASSIVE:
+            rows: list[RawRow] = []
+            for key, q in list(self._queues.items()):
+                if key in self._holds or q.held:
+                    rows += self._release(key, None, "at_stop")
+            return rows
         for q in self._queues.values():
             for held in q.held.values():
                 self._drop(held, "shutdown")
             q.held.clear()
+        return []
 
     def stats(self) -> dict:
         """Counters; in ``keep_all`` the drops are what strict would drop (every message is written)."""
         c = self.counters
-        return {
+        out = {
             "sequence_handling": self.mode,
-            "messages_held": sum(len(q.held) for q in self._queues.values()),
+            "messages_held": sum(len(q.held) for q in self._queues.values()) + sum(len(h.items) for h in self._holds.values()),
             "messages_reordered": c["messages_reordered"],
             "messages_dropped": c["messages_dropped"],
             **{f"dropped_{r}": c[f"dropped_{r}"] for r in REASONS},
@@ -185,22 +264,44 @@ class Sequencer:
             "rebirth_requests_blocked": c["rebirth_requests_blocked"],
             "duplicate_aliases": c["duplicate_aliases"],
         }
+        if self.mode == STRICT_PASSIVE:
+            keeping = sum(1 for k in self._keeping if k not in self._nodes)
+            out.update(passive_hold_seconds=self.hold_s, edge_nodes_keeping=keeping,
+                       edge_nodes_strict=len(self._nodes) - len(self._holds), edge_nodes_holding=len(self._holds),
+                       **{k: c[k] for k in PASSIVE_COUNTERS})
+        return out
 
     def edge_nodes(self) -> list[dict]:
         """Each edge node the decisions know, and its devices: online or offline, since when (epoch ms) and what
         changed it (``NBIRTH``, ``NDEATH``, ``DBIRTH``, ``DDEATH``, ``reorder timeout``)."""
+        passive = self.mode == STRICT_PASSIVE
         out = []
-        for (group_id, edge_node_id), n in sorted(self._nodes.items()):
-            devices = [{"device_id": d, "online": online, "since": n.device_since.get(d, (None, None))[0],
-                        "changed_by": n.device_since.get(d, (None, None))[1]} for d, online in sorted(n.devices.items())]
-            out.append({"group_id": group_id, "edge_node_id": edge_node_id, "online": n.online, "since": n.since,
-                        "changed_by": n.changed_by, "bdseq": n.birth_bdseq, "devices": devices})
+        for key in sorted(set(self._nodes) | (set(self._keeping) if passive else set())):
+            group_id, edge_node_id = key
+            n = self._nodes.get(key)
+            if n is None:                           # strict_passive, keeping: its state unknown here
+                since, seen = self._keeping[key]
+                entry = {"group_id": group_id, "edge_node_id": edge_node_id, "online": None, "since": since,
+                         "changed_by": None, "bdseq": None,
+                         "devices": [{"device_id": d, "online": None, "since": None, "changed_by": None} for d in sorted(seen)]}
+            else:
+                devices = [{"device_id": d, "online": online, "since": n.device_since.get(d, (None, None))[0],
+                            "changed_by": n.device_since.get(d, (None, None))[1]} for d, online in sorted(n.devices.items())]
+                entry = {"group_id": group_id, "edge_node_id": edge_node_id, "online": n.online, "since": n.since,
+                         "changed_by": n.changed_by, "bdseq": n.birth_bdseq, "devices": devices}
+            if passive:
+                hold = self._holds.get(key)
+                entry.update(sequence_state="keeping" if n is None else "holding" if hold else "strict",
+                             holding_since=hold.since_ms if hold else None, held=self._held(key) if hold else 0)
+            out.append(entry)
         return out
 
     def rebirth_requested(self, group_id: str, edge_node_id: str, now: float) -> None:
         """A rebirth request sent outside these decisions (an operator's): it counts for the 5 s limit, so an
-        automatic one doesn't follow right behind it."""
-        self._last_request[(group_id, edge_node_id)] = now
+        automatic one doesn't follow right behind it. strict_passive sends none: its decisions mirror the other host's
+        requests, which this one doesn't touch."""
+        if self.mode != STRICT_PASSIVE:
+            self._last_request[(group_id, edge_node_id)] = now
 
     def keep_all_from_now(self) -> list[RawRow]:
         """Switch to ``keep_all`` (rebirths can't be requested any more): the held messages get their rows now, in
@@ -226,7 +327,10 @@ class Sequencer:
         if t.message_type == "NBIRTH":
             q.expected = 0
         elif t.message_type == "NDEATH":
-            return self._handle(o, now)
+            rows = self._handle(o, now)
+            if self.mode == STRICT_PASSIVE:
+                self._after_ndeath(key, o, rows)
+            return rows
         seq = o.full.get("seq")
         if seq is None:
             return self._drop(o, "no_seq")
@@ -241,6 +345,10 @@ class Sequencer:
         if t.message_type == "NBIRTH":
             self._prune(q, o.full.get("timestamp"))
         rows = self._handle(o, now)
+        if t.message_type == "NBIRTH" and rows and self.mode == STRICT_PASSIVE:
+            self._resolve(key, "nbirth")            # strict from here: the held ones dropped, as strict did
+            self._died.pop(key, None)
+            self._keeping.pop(key, None)
         nxt = _next(seq)
         while q.held:
             held = q.held.pop(nxt, None)
@@ -305,11 +413,15 @@ class Sequencer:
         if kind == "NDATA":
             if node is None or not node.online:
                 self._request_rebirth(key, now)
+                if self.mode == STRICT_PASSIVE and node is not None:
+                    self._start_hold(key, now)
                 return self._drop(o, "unknown_node" if node is None else "node_offline")
             return [row] if _seq_check(node, decoded.get("seq")) else self._drop(o, "seq_check")
         if kind == "DDATA":
             if node is None or device not in node.devices or not node.online:
                 self._request_rebirth(key, now)
+                if self.mode == STRICT_PASSIVE and node is not None:
+                    self._start_hold(key, now)
                 return self._drop(o, "unknown_node" if node is None else "unknown_device" if device not in node.devices
                                   else "node_offline")
             return [row] if _seq_check(node, decoded.get("seq")) else self._drop(o, "seq_check")
@@ -391,7 +503,145 @@ class Sequencer:
         if self._request is not None:
             self._request(*key)
 
-    def _drop(self, o: Outcome, reason: str) -> list[RawRow]:
+    # ------------------------------------------------------------------ 4. strict_passive
+
+    def _keep(self, o: Outcome, key: tuple[str, str]) -> list[RawRow]:
+        """An edge node not born since the start: its row at once (the other host knows it), but what every host drops.
+        Its NDEATH makes it known and offline (as the other host has it after accepting it)."""
+        t = o.topic
+        seen = self._keeping.setdefault(key, (o.row.inserted_at, set()))[1]
+        if t.device_id is not None:
+            seen.add(t.device_id)
+        typed = self._typed(o)
+        if typed is None:
+            return self._drop(o, "undecodable")
+        _, decoded, row = typed
+        if t.message_type == "NDEATH":
+            try:
+                bdseq = _bdseq(decoded)
+            except ValueError:
+                bdseq = None
+            if bdseq is None:
+                return self._drop(o, "no_bdseq")
+            node = self._nodes[key] = _Node()
+            node.birth_bdseq = bdseq
+            node.mark(False, row.inserted_at, "NDEATH")
+            for d in sorted(seen):
+                node.mark_device(d, False, row.inserted_at, "NDEATH")
+            self._died[key] = row.inserted_at
+            self._keeping.pop(key, None)
+        elif decoded.get("seq") is None:
+            return self._drop(o, "no_seq")
+        self.counters["rows_kept_before_nbirth"] += 1
+        return [row]
+
+    def _start_hold(self, key: tuple[str, str], now: float) -> None:
+        if key not in self._holds:
+            self._holds[key] = _Hold(now, int(self._clock() * 1000))
+            self.counters["holds_started"] += 1
+
+    def _held(self, key: tuple[str, str]) -> int:
+        hold, q = self._holds.get(key), self._queues.get(key)
+        return (len(hold.items) if hold else 0) + (len(q.held) if q else 0)
+
+    def _after_ndeath(self, key: tuple[str, str], o: Outcome, rows: list[RawRow]) -> None:
+        """An NDEATH with the NBIRTH's ``bdSeq`` while holding: the edge is gone, it can't answer the other host's
+        request, so no NBIRTH says nothing: strict's drops stand. Accepted (or so): what came before it times out as
+        strict."""
+        node = self._nodes.get(key)
+        if node is None:
+            return
+        if key in self._holds:
+            try:
+                bdseq = _bdseq(o.full)
+            except ValueError:
+                bdseq = None
+            if bdseq is None or bdseq != node.birth_bdseq:
+                return
+            self._resolve(key, "ndeath")
+        elif not rows:
+            return
+        self._died[key] = o.row.inserted_at
+
+    def _resolve(self, key: tuple[str, str], why: str) -> None:
+        """An NBIRTH or the edge node's NDEATH: the held ones dropped with strict's reasons."""
+        hold = self._holds.pop(key, None)
+        if hold is None:
+            return
+        logger.info("[%s] %s/%s: %s: %d held messages dropped (as strict)", self._name, *key, why.upper(), len(hold.items))
+        for o, reason in hold.items:
+            self._drop(o, reason, hold=False)
+            self.counters[f"held_dropped_at_{why}"] += 1
+
+    def _release(self, key: tuple[str, str], now: float | None, why: str) -> list[RawRow]:
+        """No NBIRTH within the limit (or the cap, or the stop): the held messages (strict's drops and its reorder
+        queue) get their rows in arrival order, stamped now; then the edge node goes on strict from the last one
+        (online, its last ``seq``, the devices and the births' types of the held messages)."""
+        hold, q = self._holds.pop(key, None), self._queues.get(key)
+        items = [o for o, _ in hold.items] if hold else []
+        if q is not None:
+            items += q.held.values()
+            q.held.clear()
+        items.sort(key=lambda o: o.row.inserted_at)          # stable: arrival order
+        node = self._nodes.get(key)
+        ms = int(self._clock() * 1000)
+        rows: list[RawRow] = []
+        last_seq = None
+        for o in items:
+            typed = self._typed(o)
+            if typed is None:
+                self._drop(o, "undecodable", hold=False)
+                continue
+            _, decoded, row = typed
+            kind, device = o.topic.message_type, o.topic.device_id
+            if kind == "NDEATH":                               # not the NBIRTH's bdSeq (that one ends the hold)
+                self._drop(o, "bdseq_mismatch", hold=False)
+                continue
+            if kind == "NBIRTH":
+                try:
+                    bdseq = _bdseq(decoded)
+                except ValueError:
+                    bdseq = None
+                if decoded.get("timestamp") is None or bdseq is None:
+                    self._drop(o, "invalid_birth", hold=False)
+                    continue
+                node = self._nodes.setdefault(key, _Node())
+                self._maps.pop(key, None)
+                node.birth_bdseq = bdseq
+                node.mark(True, decoded["timestamp"], "NBIRTH")
+                self._keeping.pop(key, None)
+                self._births(key, None, decoded["metrics"], 0.0 if now is None else now)
+            elif node is not None and kind == "DBIRTH":
+                node.mark_device(device, True, _timestamp(decoded, row.inserted_at), "DBIRTH")
+                self._births(key, device, decoded["metrics"], 0.0 if now is None else now)
+            elif node is not None and kind == "DDEATH":
+                node.mark_device(device, False, _timestamp(decoded, row.inserted_at), "DDEATH")
+            elif node is not None and kind == "DDATA" and device not in node.devices:
+                node.mark_device(device, True, ms, "hold limit")
+            if decoded.get("seq") is not None:
+                last_seq = decoded["seq"]
+            rows.append(dataclasses.replace(row, inserted_at=ms))
+            self.counters[f"held_written_{why}"] += 1
+        if why != "at_stop":
+            if node is not None:
+                if not node.online:
+                    node.mark(True, ms, "hold limit")
+                if last_seq is not None:
+                    node.last_seq = last_seq
+            if q is not None:
+                if last_seq is not None:
+                    q.expected = _next(last_seq)
+                q.last_update = now
+        self._died.pop(key, None)
+        return rows
+
+    def _drop(self, o: Outcome, reason: str, hold: bool = True) -> list[RawRow]:
+        """No row (counted by reason). strict_passive, the edge node holding: held instead (unless every host drops it)."""
+        if hold and self._holds and reason not in _ALWAYS_DROPPED:
+            h = self._holds.get((o.topic.group_id, o.topic.edge_node_id))
+            if h is not None:
+                h.items.append((o, reason))
+                return []
         self.counters["messages_dropped"] += 1
         self.counters[f"dropped_{reason}"] += 1
         logger.debug("[%s] %s: no row (%s)", self._name, o.row.msg_topic, reason)
