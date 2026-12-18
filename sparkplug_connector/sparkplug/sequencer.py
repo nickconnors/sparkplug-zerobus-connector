@@ -218,7 +218,7 @@ class Sequencer:
                     after = [h for h in q.held.values() if died is None or h.row.inserted_at > died]
                     if after:
                         self._start_hold(key, now)
-                    logger.info("[%s] %s/%s: no seq %d for %.0f ms: %d held messages held for the NBIRTH, %d dropped "
+                    logger.info("[%s] %s/%s: no seq %d for %.0f ms: %d messages held for the NBIRTH, %d dropped "
                                 "(strict_passive: no rebirth request)", self._name, *key, q.expected,
                                 self.timeout_s * 1000, len(after), len(q.held) - len(after))
                     for held in q.held.values():
