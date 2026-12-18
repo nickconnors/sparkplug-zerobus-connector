@@ -14,7 +14,8 @@ Sparkplug 3.0 edge) and writes **one row per Sparkplug message** to a Delta tabl
 - **NBIRTH procedure call**: on each edge node birth it can call a stored procedure of yours, by default
   `create_edge_node_schema`, to (re)build per-model views.
 - **Strict Sparkplug sequencing** (by default): `seq` reordering, drop-until-rebirth and rebirth requests (NCMD)
-  as Eclipse Tahu's host library decides them, or a row for every message (`sequence_handling`, below).
+  as Eclipse Tahu's host library decides them; the same without requests of its own next to another host application
+  that sends them (`strict_passive`); or a row for every message (`sequence_handling`, below).
 
 Several sources can run in one connector (each target table has its own queue and writer). Running it,
 Docker and the web UI: the [repository README](../../README.md).
@@ -26,7 +27,7 @@ Docker and the web UI: the [repository README](../../README.md).
 | `msg_id` | a new UUID per row |
 | `msg_topic`, `namespace`, `group_id`, `message_type`, `edge_node_id`, `device_id` | from the topic `spBv1.0/<group>/<type>/<edge>[/<device>]` (`device_id` null for node messages) |
 | `msg` | the payload as Tahu JSON (`tahu_json.py`; GZIP/DEFLATE-compressed payloads decompressed) |
-| `inserted_at` | epoch milliseconds at receipt (a message held for a missing `seq`: when it is put back in order) |
+| `inserted_at` | epoch milliseconds at receipt (a message held for a missing `seq`: when it is put back in order; held by `strict_passive` and then written: when it is written) |
 
 Stored: births, deaths and data of edge nodes and devices (NBIRTH, NDATA, NDEATH, DBIRTH, DDATA,
 DDEATH); with `sequence_handling: strict` (the default) only those its checks pass (below). Skipped
@@ -110,9 +111,11 @@ sources:
     state_format: v3                       # v3: spBv1.0/STATE/<id> JSON; v2: legacy STATE/<id> ONLINE/OFFLINE
     offline_after_seconds: 30              # OFFLINE (and disconnect) after Zerobus writes failed this long
     online_after_seconds: 30               # ONLINE again after Zerobus has been healthy this long
-    sequence_handling: strict              # strict: seq order, drops until the rebirth; keep_all: a row for every message
+    sequence_handling: strict              # strict: seq order, drops until the rebirth; keep_all: a row for every message;
+                                           # strict_passive: strict, another host application requests the rebirths
     sequence_reordering_timeout: 5000      # ms to wait for a missing seq
-    block_auto_rebirth: false              # true: no rebirth requests (only with keep_all; see below)
+    block_auto_rebirth: false              # true: no rebirth requests (with keep_all; strict_passive sends none anyway)
+    passive_hold_seconds: 30               # strict_passive: how long held messages wait for the other host's NBIRTH
     edge_node_schemas:                     # on NBIRTH: CALL <procedure>(prefix, group, edge, false)
       enabled: true
       warehouse_id: ...                    # SQL warehouse; the Zerobus service principal runs the call
@@ -252,12 +255,58 @@ tested against Tahu's own classes. They hold as a plain subscriber and as primar
   after a refusal (above) none is sent. The connector sends no other commands: no DCMD and no metric writes.
 - **`keep_all`:** every message gets its row at once; the same decisions run alongside, so the rebirth requests are
   the same and the health counts what strict would have dropped. `block_auto_rebirth: true` (no rebirth requests)
-  needs it: strict ends an edge node's drops only with a rebirth.
+  needs it (or `strict_passive`): strict ends an edge node's drops only with a rebirth.
 - **Compressed payloads** (GZIP/DEFLATE) are checked decompressed: Tahu's own checks read them as received, where
   only `seq` is outside, so a compressed birth would never pass.
 
 Messages held for a missing `seq` are in memory only: a crash or stop loses them (counted at a stop as
 `shutdown`), as in a Tahu host application.
+
+### `strict_passive`: next to another host application that requests the rebirths
+
+For a connector that runs as a plain subscriber next to another Sparkplug host application (for example the edges'
+primary host) which sends the rebirth requests, when the connector's MQTT user may not publish NCMDs and its rows
+should match that host's. Plain `strict` can't do without its own requests: after the connector starts, and after a
+gap only it saw, nobody would ask, and it would drop an edge node's data until it happens to rebirth. So
+`strict_passive` **never sends an automatic rebirth request** (they are decided and counted as
+`rebirth_requests_blocked`; the operator's request on the **Edge nodes** page still works), and per edge node:
+
+- **Keeping**, from the connector's start until the edge node's first NBIRTH: every message gets its row at once,
+  as received (the other host knows the edge node, the connector doesn't yet). Only what any host drops is dropped:
+  a message without `seq`, an NDEATH without `bdSeq`. An NDEATH ends it too: the edge node is then known and
+  offline, as the other host has it after that NDEATH.
+- **Strict** from an NBIRTH on: exactly as `strict`.
+- **Holding**, where strict would drop and ask for a rebirth (the reorder timeout; NDATA or DDATA from an offline
+  edge node; DDATA from a device not born): strict's decisions go on unchanged, but what they drop for the edge node
+  is **held** instead. Then:
+  - **its NBIRTH** (the other host saw the same gap and asked; its NBIRTH usually comes about 5-6 s after the gap,
+    the other host's own timeout plus the request): the held messages are dropped, as strict drops them (the same
+    rows and the same `dropped` counts as `strict`), and the edge node goes on strict from that NBIRTH;
+  - **no NBIRTH within `passive_hold_seconds`** (default 30, counted from when the holding began; only this connector
+    saw the gap, for example its own connection broke): the held messages get their rows, in the order they came,
+    stamped then (`inserted_at`), and the edge node goes on strict from the last one;
+  - **an NDEATH with the NBIRTH's `bdSeq`**: the held messages are dropped (as strict; a dead edge can't answer the
+    other host's request, so a missing NBIRTH says nothing), and the NDEATH itself is handled as strict handles it.
+  At a reorder timeout, what came before the edge node's NDEATH is dropped as strict. A birth that repeats an alias
+  holds nothing (strict keeps it and what follows; only the request is left out).
+- At most 5,000 held messages per edge node (beyond that they are written as at the limit); everything held,
+  holding or waiting for a missing `seq`, is written when the source stops (after a restart every edge node starts
+  keeping again).
+
+**Use it only while another host application requests the rebirths**, with the **same `sequence_reordering_timeout`**
+as that host (5000 ms by default, as Eclipse Tahu's) so both decide at the same moments; the source logs a WARNING at
+start. Go back to `strict` (with `block_auto_rebirth: false`) once the connector's MQTT user may publish on
+`spBv1.0/+/NCMD/+`, and before that other host is retired: without it nobody asks, and held messages are only ever
+written late. A refused NCMD (only the operator's can be sent) stops further NCMDs but leaves the mode as it is.
+
+Where the rows still differ from the other host's (by design):
+- messages this connector never received (its own outage);
+- a gap both see while an edge node is still keeping (the other host drops about 5-6 s of its messages, this
+  connector keeps them), and the first NDEATH or data of an edge node the other host has never seen born;
+- the other host's own restarts (it drops an edge node's data until the births it asks for; this connector keeps
+  them), and an edge node that doesn't answer the other host's request within the limit (written here);
+- a different `sequence_reordering_timeout` on the two hosts, or a hold an NDEATH resolved the other way;
+- held rows' `inserted_at` (when written, as strict stamps released rows) and order (arrival).
 
 ## Health
 
@@ -272,10 +321,13 @@ found), `..._failures`, `..._gave_up`, `..._pending`, `..._last_error`; with the
 handling: `sequence_handling`, `messages_held`, `messages_reordered`, `messages_dropped` and `dropped` (by
 reason: `gap_timeout`, `pruned_at_nbirth`, `replaced_seq`, `no_seq`, `unknown_node`, `node_offline`,
 `unknown_device`, `device_offline`, `no_bdseq`, `bdseq_mismatch`, `seq_check`, `invalid_birth`, `undecodable`,
-`shutdown`; in `keep_all` what strict would drop), `rebirth_requests` (decided), `rebirth_requests_sent`,
+`shutdown`; in `keep_all` what strict would drop; in `strict_passive` what it held and dropped), `rebirth_requests` (decided), `rebirth_requests_sent`,
 `..._rate_limited`, `..._blocked`, `..._failed` (not connected), `rebirth_requests_on_request` (the operator's), `..._not_sent_refused`, `rebirth_refused` (true
 once the MQTT server refused them), `block_auto_rebirth`, `duplicate_aliases`, `sequence_errors` (messages written
-as received because the sequencing failed). `/api/metrics`
+as received because the sequencing failed); with `strict_passive` also `passive_hold_seconds`, `edge_nodes_keeping`,
+`edge_nodes_strict`, `edge_nodes_holding`, `rows_kept_before_nbirth`, `holds_started`, `held_dropped_at_nbirth`,
+`held_dropped_at_ndeath`, `held_written_after_limit`, `held_written_at_cap`, `held_written_at_stop`
+(`messages_held` includes the held ones). `/api/metrics`
 has the same counters under `clients.<name>.sparkplug`, the writers under `zerobus_targets` and the logs
 under `wal`.
 
@@ -284,7 +336,10 @@ under `wal`.
 (`device_id`, `online`, `since`, `since_iso`, `changed_by`), with Sparkplug 3.0's times: a birth's own
 timestamp (`NBIRTH`, `DBIRTH`), an NDEATH's receipt (the host's UTC time: the MQTT server may publish it as the
 will; its devices go offline then too), a DDEATH's timestamp, and the host's time when the reorder timeout sets an
-edge node offline (`reorder timeout`). The web page's **Edge nodes** shows the same. Metric values aren't kept,
+edge node offline (`reorder timeout`). With `strict_passive` also `sequence_state` (`keeping`, `strict`, `holding`),
+`holding_since` (epoch ms, and `holding_since_iso`) and `held`; a keeping edge node is listed with `online` null (not
+known yet) and the devices seen. The web page's **Edge nodes** shows the same (a Rows column for `strict_passive`
+sources). Metric values aren't kept,
 so nothing is marked STALE here: that shows in the tables downstream.
 
 ## Web page
@@ -293,7 +348,8 @@ The connector's web page (the [repository README](../../README.md#web-ui)): **So
 their state and role (primary host or plain subscriber), starts and stops them, and adds, edits and deletes them
 (asking before a delete): endpoint, username and password, client id, keep-alive, topics, target table, TLS files
 (CA, client certificate and key, from the **Certificates** page, and hostname checking), primary host id, STATE format,
-offline/online seconds, Rows (`sequence_handling`), Reordering timeout, Block auto rebirth, and the NBIRTH call
+offline/online seconds, Rows (`sequence_handling`), Reordering timeout, Block auto rebirth, Hold limit
+(`passive_hold_seconds`, shown for `strict_passive`), and the NBIRTH call
 (switch, SQL warehouse, procedures, schema prefix, the views check). A save restarts the source and writes the file
 the connector was started with (`--config`): fields the dialog doesn't show and unchanged fields stay as written
 there, `${env:...}` placeholders included; the password is the name of an environment variable (saved as

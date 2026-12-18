@@ -18,7 +18,8 @@ row per Sparkplug message** to a Delta table through [Zerobus Ingest](https://do
 - **Strict Sparkplug sequencing** (by default): messages put back in `seq` order, an edge node's messages
   dropped after a gap until its rebirth, rebirth requests (NCMD) to edge nodes it hasn't seen born, as Eclipse
   Tahu's host library decides them (ported and tested against it); or a row for every message
-  (`sequence_handling: keep_all`).
+  (`sequence_handling: keep_all`); or, next to another host application that requests the rebirths, strict
+  without requests of its own (`sequence_handling: strict_passive`: below).
 - **Web UI** to add, edit, start and stop sources and Zerobus, with an optional login; a health endpoint for
   Docker.
 
@@ -34,7 +35,7 @@ to run the connector:
 |---|---|---|
 | Edge setting | MQTT Transmission's Primary Host ID = the connector's `primary_host_id`, store and forward on | nothing to change |
 | Connector down, or Databricks unreachable | the edges buffer and send the backlog (flagged historical) once it is ONLINE again: nothing lost | messages published meanwhile are lost |
-| Start | the edges rebirth when it goes ONLINE | it asks each edge node it finds publishing for a rebirth (NCMD, ~5 s after its first message; the MQTT user needs publish rights on `spBv1.0/+/NCMD/+`), unless `block_auto_rebirth: true` (with `sequence_handling: keep_all`) |
+| Start | the edges rebirth when it goes ONLINE | it asks each edge node it finds publishing for a rebirth (NCMD, ~5 s after its first message; the MQTT user needs publish rights on `spBv1.0/+/NCMD/+`), unless `block_auto_rebirth: true` (with `sequence_handling: keep_all`) or `sequence_handling: strict_passive` |
 | Other hosts | while the connector is OFFLINE, MQTT Transmission **disconnects from the MQTT server for every subscriber**, not only for the connector | no effect on anything else |
 
 MQTT Transmission has **one** primary host per transmitter. If another application is already its primary
@@ -44,6 +45,18 @@ id fight over STATE, and two with different ids write every row twice.
 
 As a plain subscriber next to another primary host, the connector gets data only while that host is
 ONLINE: MQTT Transmission publishes only then (and buffers for its primary host alone).
+
+### Next to another host application that requests the rebirths: `strict_passive`
+
+When the connector runs as a plain subscriber next to another Sparkplug host application (for example the edges'
+current primary host) whose rows it should match, and its MQTT user may not publish NCMDs yet, set
+`sequence_handling: strict_passive` (and the **same `sequence_reordering_timeout`** as that host). It sends no
+rebirth requests and relies on the other host's: each edge node gets a row for every message until its first NBIRTH
+since the connector started; from then on the rows are strict's, and after a gap the edge node's messages are held
+for up to `passive_hold_seconds` (30) waiting for the NBIRTH the other host asks for (dropped then, as that host
+drops them; written if none comes, as only the connector saw the gap). Go back to `strict` once the MQTT user may
+publish on `spBv1.0/+/NCMD/+`, and before that other host is retired. Details and the remaining differences:
+[the Sparkplug reference](sparkplug_connector/sparkplug/README.md#strict_passive-next-to-another-host-application-that-requests-the-rebirths).
 
 ## Quick start
 
@@ -91,7 +104,8 @@ password). Optionally any other value can come from the environment too: `'${env
 `'${env:NAME:default}'`, in the file.
 
 The MQTT user needs to subscribe to `spBv1.0/#`, to publish rebirth requests on `spBv1.0/+/NCMD/+` (unless
-`block_auto_rebirth: true`; some MQTT servers, Chariot among them, close the connection on a refused publish)
+`block_auto_rebirth: true` or `sequence_handling: strict_passive`; some MQTT servers, Chariot among them, close the
+connection on a refused publish)
 and, as a primary host, to publish its own STATE topic (`spBv1.0/STATE/<primary_host_id>`). For **MQTT over TLS** use `mqtts://<host>:8883` (an `mqtts://` endpoint on a plain port, e.g. 1883, fails with `UNEXPECTED_EOF_WHILE_READING`); a private CA, client
 certificates and the other TLS settings go under the source's `security:` (commented in the example).
 
