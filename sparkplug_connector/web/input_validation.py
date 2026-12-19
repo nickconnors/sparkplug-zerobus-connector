@@ -412,7 +412,7 @@ def validate_source_config(config: Dict[str, Any]) -> Dict[str, Any]:
         except ValueError:
             seconds = -1.0
         if not seconds > 0 or seconds != seconds or seconds == float('inf'):
-            raise ValidationError(f"passive_hold_seconds: a number of seconds, more than 0 (not {hold!r})")
+            raise ValidationError(f"passive_hold_seconds: a finite number of seconds, more than 0 (not {hold!r})")
         validated['passive_hold_seconds'] = int(seconds) if seconds.is_integer() else seconds
 
     # Log validation success

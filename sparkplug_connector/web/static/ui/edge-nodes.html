@@ -40,14 +40,14 @@
               <tr>
                 <td x-text="n.group_id"></td>
                 <td><strong x-text="n.edge_node_id"></strong></td>
-                <td class="nowrap"><span class="dot" :class="n.unknown ? 'dot-off' : (n.online ? 'dot-ok' : 'dot-err')"></span><span x-text="n.stateText"></span></td>
+                <td class="nowrap"><span class="dot" :class="n.online ? 'dot-ok' : 'dot-err'"></span><span x-text="n.stateText"></span></td>
                 <td class="nowrap"><span x-text="n.sinceText"></span> <small class="muted" x-text="n.ago"></small></td>
                 <td x-text="n.changedBy"></td>
                 <td x-text="n.bdseq"></td>
                 <td x-show="group.passive" class="nowrap" :class="n.holding ? 'warn-text' : ''" x-text="n.rows"></td>
                 <td>
                   <template x-for="d in n.devices" :key="d.device_id">
-                    <span class="tag" :title="d.title"><span class="dot" :class="d.unknown ? 'dot-off' : (d.online ? 'dot-ok' : 'dot-err')"></span><span x-text="d.device_id"></span></span>
+                    <span class="tag" :title="d.title"><span class="dot" :class="d.online ? 'dot-ok' : 'dot-err'"></span><span x-text="d.device_id"></span></span>
                   </template>
                   <span class="muted" x-show="n.devices.length === 0">—</span>
                 </td>

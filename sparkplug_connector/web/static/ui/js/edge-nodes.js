@@ -50,8 +50,7 @@ document.addEventListener('alpine:init', () => {
           group_id: n.group_id,
           edge_node_id: n.edge_node_id,
           online: !!n.online,
-          unknown: n.online === null || n.online === undefined,
-          stateText: n.online === null || n.online === undefined ? 'Unknown' : (n.online ? 'Online' : 'Offline'),
+          stateText: n.online ? 'Online' : 'Offline',
           rows: this.rowsText(n),
           holding: n.sequence_state === 'holding',
           sinceText: window.fmt.dateTime(n.since),
@@ -61,9 +60,7 @@ document.addEventListener('alpine:init', () => {
           devices: (n.devices || []).map((d) => ({
             device_id: d.device_id,
             online: !!d.online,
-            unknown: d.online === null || d.online === undefined,
-            title: d.online === null || d.online === undefined ? 'state unknown (no NBIRTH yet)'
-              : (d.online ? 'online' : 'offline') + ' since ' + window.fmt.dateTime(d.since) + (d.changed_by ? ' (' + d.changed_by + ')' : ''),
+            title: (d.online ? 'online' : 'offline') + ' since ' + window.fmt.dateTime(d.since) + (d.changed_by ? ' (' + d.changed_by + ')' : ''),
           })),
         })),
       }));

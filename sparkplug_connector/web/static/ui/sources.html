@@ -205,7 +205,7 @@
           <div class="grid3" x-show="form.sequence_handling === 'strict_passive'">
             <div>
               <label for="s-hold">Hold limit (s)</label>
-              <input id="s-hold" type="number" min="1" step="any" x-model="form.passive_hold_seconds" placeholder="30">
+              <input id="s-hold" type="number" min="0.001" step="any" x-model="form.passive_hold_seconds" placeholder="30">
             </div>
             <div class="span2">
               <small class="muted">strict_passive: for a connector next to another Sparkplug host application that

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections import Counter
 from typing import Any, Callable
@@ -117,6 +118,7 @@ class SparkplugClient(ProtocolClient):
                            source_name, self.sequencer.hold_s)
         self._ticker: asyncio.Task | None = None      # the reorder timeouts, for the source's life (across reconnects)
         self._closing = False                         # our own disconnect: not a refused NCMD
+        self._refused_at: str | None = None           # when the NCMDs were found refused (UTC, HH:MM:SS)
         self._ncmd_at: float | None = None            # when the last NCMD went out on this connection
         self._refusals = 0                            # connections lost right after an NCMD, in a row
         self.rebirth_refused = False                  # the server refused NCMDs: none sent until the source restarts
@@ -291,7 +293,7 @@ class SparkplugClient(ProtocolClient):
             **{f"skipped_{s.value}": self.counters[f"skipped_{s.value}"] for s in Skip},
             "state_republished": self.counters["state_republished"],
             **self.sequencer.stats(),
-            "sequence_errors": self.counters["sequence_errors"],
+            "sequence_errors": self.counters["sequence_errors"] + self.sequencer.counters["sequence_errors"],
             "block_auto_rebirth": self.block_auto_rebirth,
             "rebirth_requests_sent": self.counters["rebirth_requests_sent"],
             "rebirth_requests_on_request": self.counters["rebirth_requests_on_request"],
@@ -324,20 +326,23 @@ class SparkplugClient(ProtocolClient):
             return False, f"the NCMD on {topic} wasn't sent (see the log)"
         return True, f"NCMD sent on {topic}"
 
-    def _request_rebirth(self, group_id: str, edge_node_id: str) -> None:
-        """The sequencer asks an edge node for a rebirth: an NCMD (QoS 0, not retained)."""
+    def _request_rebirth(self, group_id: str, edge_node_id: str) -> str | None:
+        """The sequencer asks an edge node for a rebirth: an NCMD (QoS 0, not retained). Returns why none is sent
+        (for the sequencer's log), None when it goes out."""
         topic = rebirth_topic(group_id, edge_node_id)
         if self.rebirth_refused:
             self.counters["rebirth_requests_not_sent_refused"] += 1
-            return
+            return "the MQTT server refused this source's NCMDs" + (
+                f" (the ERROR at {self._refused_at} UTC)" if self._refused_at else "")
         client = self._client
         if client is None or not self.subscribed.is_set():
             self.counters["rebirth_requests_failed"] += 1
             logger.warning("[%s] rebirth request on %s not sent: not connected", self.source_name, topic)
-            return
+            return "not connected"
         task = asyncio.get_running_loop().create_task(self._send_rebirth(client, topic))
         self._state_tasks.add(task)
         task.add_done_callback(self._state_tasks.discard)
+        return None
 
     async def _send_rebirth(self, client: aiomqtt.Client, topic: str) -> bool:
         self._ncmd_at = time.monotonic()
@@ -367,6 +372,7 @@ class SparkplugClient(ProtocolClient):
                            "user %r may not publish on spBv1.0/<group>/NCMD/<edge node>", self.source_name, user)
             return
         self.rebirth_refused = True
+        self._refused_at = time.strftime("%H:%M:%S", time.gmtime())     # the ERROR below, for the sequencer's lines
         if self.sequence_handling == STRICT_PASSIVE:      # it needs none of its own: the rows stay strict_passive's
             logger.error("[%s] the MQTT server closed the connection right after a rebirth request (NCMD) %d times in "
                          "a row: user %r may not publish on spBv1.0/<group>/NCMD/<edge node>. No more rebirth requests "
@@ -466,15 +472,17 @@ def _valid_id(value: Any) -> bool:
 
 
 def _seconds(value: Any, default: float) -> float:
-    """A number of seconds from the configuration (empty: the default); ValueError if not a number."""
+    """``passive_hold_seconds`` from the configuration (empty: the default): a positive, finite number of seconds (the
+    web page's rule too), else ValueError (YAML's ``.inf`` would hold for good)."""
     if value is None or str(value).strip() == "":
         return default
-    if isinstance(value, bool):
-        raise ValueError(f"passive_hold_seconds must be a positive number of seconds, not {value!r}")
     try:
-        return float(str(value).strip())
+        seconds = float(str(value).strip()) if not isinstance(value, bool) else math.nan
     except ValueError:
-        raise ValueError(f"passive_hold_seconds must be a positive number of seconds, not {value!r}") from None
+        seconds = math.nan
+    if not seconds > 0 or not math.isfinite(seconds):
+        raise ValueError(f"passive_hold_seconds must be a positive, finite number of seconds, not {value!r}")
+    return seconds
 
 
 def _flag(value: Any) -> bool:

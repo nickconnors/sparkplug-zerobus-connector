@@ -7,6 +7,7 @@ datatype; the timeout with Tahu's real timer in two scenarios. Skipped without J
 """
 from __future__ import annotations
 
+import json
 import time
 import uuid
 
@@ -301,3 +302,79 @@ def test_strict_passive_joining_mid_session_writes_tahu_s_rows_from_its_first_me
     both.host.close()
     assert both.rows == both.host.rows[len(prefix):]
     assert not both.requests and both.seq.stats()["rebirth_requests"] == len(both.host.requests)
+
+
+# ----------------------------------------------------------------------------- strict_passive: a gap only it sees
+
+@st.composite
+def missed(draw):
+    """A session both see from its NBIRTH (births of D1, D2, then data); strict_passive then misses a run of data
+    messages (its connection lost, say; perhaps with a new device's DBIRTH) that Tahu gets, and both get the rest in
+    seq order: data, births, deaths (repeated ones too: what strict's checks drop), some before its reorder timeout,
+    some after, some after the limit. No NBIRTH or NDEATH: those end a hold the other way. Typed, named metrics.
+    Not generated (not matched, documented): after the limit, a DDEATH as the first message here of a device whose
+    DBIRTH was missed (strict drops it without a rebirth request: nothing to hold for)."""
+    head = [("NBIRTH", None, 0, 0), ("DBIRTH", "D1", 1, None), ("DBIRTH", "D2", 2, None)]
+    counter, born, here = 3, {"D1", "D2"}, {"D1", "D2"}
+
+    def message(kinds, lost=False, after=False):
+        nonlocal counter
+        kind = draw(st.sampled_from(kinds))
+        device = None
+        if kind == "DBIRTH":
+            device = "D3" if lost else draw(st.sampled_from(["D1", "D2", "D3"]))
+            born.add(device)
+        elif kind[0] == "D":
+            device = draw(st.sampled_from(sorted(here if after and kind == "DDEATH" else born)))
+        if device is not None and not lost:
+            here.add(device)                            # its DBIRTH seen here, or known from its held messages
+        seq, counter = counter, (counter + 1) % 256
+        return kind, device, seq, None
+    head += [message(["NDATA", "DDATA"]) for _ in range(draw(st.integers(0, 3)))]
+    lost = [message(["NDATA", "DDATA", "DDATA", "DBIRTH"], lost=True) for _ in range(draw(st.integers(1, 4)))]
+    rest_kinds = ["NDATA", "DDATA", "DDATA", "DDATA", "DDEATH", "DDEATH", "DBIRTH"]
+    before = [message(rest_kinds) for _ in range(draw(st.integers(1, 8)))]
+    during = [message(rest_kinds) for _ in range(draw(st.integers(0, 8)))]
+    after = [message(rest_kinds, after=True) for _ in range(draw(st.integers(0, 5)))]
+    return head, lost, before, during, after
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+@given(missed())
+def test_a_gap_only_strict_passive_sees_is_written_after_the_limit_as_tahu_wrote_it(tahu, session):
+    """Code review #2+#3: Tahu (the host that got every message) and strict_passive, which misses some, holds the rest
+    from its reorder timeout and, without an NBIRTH, writes them after the limit: Tahu's rows but the missed ones
+    (strict's checks on the held ones, in seq order, as if the missing had come). The sequencer on its own clock
+    (Tahu's timer finds nothing to do: everything is in order there)."""
+    head, lost, before, during, after = session
+    both = Both(tahu, **PASSIVE)
+    ts, missed_ts = TS, set()
+
+    def send(kind, device, seq, bdseq, now, here=True):
+        nonlocal ts
+        ts += 1
+        topic = f"spBv1.0/{both.group}/{kind}/E1" + (f"/{device}" if device else "")
+        payload = msg(seq, bdseq, ts, [m("Count", 3, int_value=ts % 100)])
+        both.host.send(topic, payload)
+        if here:
+            both.rows += [(r.msg_topic, r.msg) for r in both.seq.on_message(convert(topic, payload, 0), now)]
+        else:
+            missed_ts.add(ts)
+    for x in head:
+        send(*x, now=0.0)
+    for x in lost:
+        send(*x, now=0.5, here=False)
+    for x in before:
+        send(*x, now=1.0)
+    assert both.seq.tick(7.0) == []                             # strict_passive's reorder timeout: holding
+    for x in during:
+        send(*x, now=8.0)
+    both.rows += [(r.msg_topic, r.msg) for r in both.seq.tick(7.0 + 600)]     # the limit: written as strict
+    for x in after:
+        send(*x, now=700.0)
+    # data from a device whose DBIRTH was missed, after the limit: held too (the other host knows it), written at its own
+    both.rows += [(r.msg_topic, r.msg) for r in both.seq.tick(700.0 + 600)]
+    both.host.drain()
+    both.host.close()
+    assert both.rows == [r for r in both.host.rows if json.loads(r[1])["timestamp"] not in missed_ts]
+    assert both.seq.stats()["messages_held"] == 0 and not both.requests

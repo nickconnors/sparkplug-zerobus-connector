@@ -166,6 +166,21 @@ async def test_strict_passive_is_chosen_with_its_hold_limit_in_the_dialog(tab):
     assert await t.input_value("#s-seq") == "strict_passive" and await t.input_value("#s-hold") == "45"
 
 
+async def test_the_dialog_takes_any_hold_limit_the_source_takes(tab):
+    """Code review #12: one rule (a positive, finite number of seconds): 0.5 is valid in the dialog too."""
+    t, path, _ = tab
+    await t.goto("/sources.html")
+    await t.click("text=Add source")
+    await t.fill("#s-name", "passive")
+    await t.fill("#s-endpoint", "mqtt://broker.example:1883")
+    await t.select_option("#s-seq", "strict_passive")
+    await t.fill("#s-hold", "0.5")
+    assert await t.locator("#s-hold").evaluate("e => e.validity.valid")
+    await t.click("dialog[open] footer >> text=Save")
+    await t.wait_for_selector("td >> text=passive")
+    assert saved(path)["passive"]["passive_hold_seconds"] == 0.5 and t.errors == []
+
+
 async def test_strict_s_fallback_for_refused_rebirths_is_chosen_in_the_dialog(tab):
     t, path, _ = tab
     await t.goto("/sources.html")

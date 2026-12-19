@@ -84,6 +84,56 @@ def test_a_message_from_before_the_first_one_is_written_at_once():
     assert r.send("DDATA", 20, at=6.0, label="d20") == []                        # after the reordering timeout: strict
 
 
+def test_the_rule_for_messages_from_before_the_first_one_ends_64_messages_after_it():
+    """Code review #1: at 50 msg/s the expected seq is 200 past the first within 4 s; a message after a real gap then
+    is not one from before the first (it is held, as strict holds it)."""
+    r = passive()
+    r.send("DDATA", 10, at=0.0, label="first")
+    for i, seq in enumerate(range(11, 210)):
+        r.send("DDATA", seq, at=0.02 * (i + 1))
+    assert r.send("DDATA", 211, at=4.5, label="after a gap") == []                # 210 missing: held
+    r.tick(9.6)
+    assert state(r)["sequence_state"] == "holding" and r.s.stats()["rows_from_before_sync"] == 0
+
+
+def test_a_message_from_before_the_first_one_counts_up_to_64_before_it():
+    r = passive()
+    r.send("DDATA", 100, at=0.0, label="first")
+    assert r.send("DDATA", 36, at=0.1, label="64 before") == ["64 before"]
+    assert r.send("DDATA", 35, at=0.2, label="65 before") == []                   # an old one: held, as strict
+    for seq in range(101, 164):                                                   # 63 in order: the rule goes on
+        r.send("DDATA", seq, at=0.3)
+    assert r.send("DDATA", 37, at=0.4, label="63 before") == ["63 before"]
+    r.send("DDATA", 164, at=0.5)                                                  # 64 past the first: it ends
+    assert r.send("DDATA", 38, at=0.6, label="62 before") == []
+    assert r.s.stats()["rows_from_before_sync"] == 2
+
+
+def test_a_dbirth_from_before_the_first_message_gives_its_types_and_birth():
+    """Code review #14: a late DBIRTH written by the rule for messages from before the first one is a birth too."""
+    r = passive()
+    r.send("DDATA", 25, at=0.0, label="d25")
+    speed = pb.Payload.Metric(name="Speed", datatype=9, float_value=1.0)
+    assert r.send("DBIRTH", 24, device="M200", at=0.1, metrics=[speed], label="m200 birth") == ["m200 birth"]
+    devices = {d["device_id"]: (d["online"], d["changed_by"]) for d in state(r)["devices"]}
+    assert devices["M200"] == (True, "DBIRTH")
+    r.send("DDATA", 26, device="M200", at=0.2, metrics=[pb.Payload.Metric(name="Speed", datatype=0, float_value=2.5)])
+    import json
+    value = next(m for m in json.loads(r.rows[-1].msg)["metrics"] if m and m.get("name") == "Speed")
+    assert value == {"name": "Speed", "dataType": "Float", "value": 2.5}
+
+
+def test_a_ddeath_from_before_the_first_message_takes_the_device_offline():
+    """Code review #14: as at the other host, which handled it in order: a later DDEATH for it is a repeat."""
+    p = passive()
+    p.send("DDATA", 25, at=0.0, label="d25")
+    assert p.send("DDEATH", 24, at=0.1) == ["DDEATH:seq24"]                     # from before the first one
+    devices = {d["device_id"]: (d["online"], d["changed_by"]) for d in state(p)["devices"]}
+    assert devices[DEV] == (False, "DDEATH")
+    assert p.send("DDEATH", 26, at=0.2) == []                                     # a repeat: dropped, as strict
+    assert p.s.stats()["dropped_device_offline"] == 1
+
+
 def test_any_device_that_sends_data_counts_as_born_until_the_nbirth():
     r = passive()
     r.send("NDATA", 10, at=0.0, label="n10")
@@ -270,6 +320,115 @@ def test_a_dbirth_held_and_written_after_the_limit_gives_its_types():
     assert speed == {"name": "Speed", "dataType": "Float", "value": 2.5}
 
 
+# ----------------------------------------------------------------------------- C: written after the limit as the other host wrote them
+
+def missed(other: Run, p: Run, sends):
+    """``other`` (plain strict, the host that saw every message) gets every message; ``p`` all but those marked lost."""
+    for lost, args, kwargs in sends:
+        other.send(*args, **kwargs)
+        if not lost:
+            p.send(*args, **kwargs)
+
+
+def test_after_the_limit_a_repeated_ddeath_is_dropped_as_at_the_host_that_saw_everything():
+    """Code review #2: the held messages go through strict's checks, as if the missing one had come: a DDEATH for a
+    device already offline is dropped, and Tahu's off-by-one drops what follows (until the NBIRTH), as there."""
+    other, p = Run(), passive()
+    for r in (other, p):
+        born(r)
+    missed(other, p, [(True, ("DDATA", 2), dict(at=0.4, label="d2")),             # lost on the way to p only
+                      (False, ("DDEATH", 3), dict(at=0.5)),
+                      (False, ("DDEATH", 4), dict(at=0.6)),                       # a repeat: device_offline
+                      (False, ("DDATA", 5), dict(at=0.7, label="d5"))])           # Tahu's off-by-one: seq_check
+    for r in (other, p):
+        r.tick(6.0)
+        r.tick(36.0)                                                              # p: the limit
+        r.send("DDATA", 6, at=37.0, label="d6")
+    assert p.labels() == [x for x in other.labels() if x != "d2"] == ["NBIRTH", "DBIRTH", "DDEATH:seq3"]
+    s = p.s.stats()
+    assert (s["held_written_after_limit"], s["dropped_device_offline"], s["dropped_seq_check"]) == (1, 1, 2)
+    assert s["messages_held"] == 0 and state(p)["sequence_state"] == "strict"
+
+
+def test_after_the_limit_the_held_are_written_in_seq_order_and_strict_goes_on_from_the_highest():
+    """Code review #3: the last arrival isn't the highest seq; the next message is in order, not a new hold."""
+    other, p = Run(), passive()
+    for r in (other, p):
+        born(r)
+    missed(other, p, [(True, ("DDATA", 2), dict(at=0.4, label="d2")),
+                      (False, ("DDATA", 3), dict(at=0.5, label="d3")),
+                      (False, ("DDATA", 5), dict(at=0.6, label="d5")),
+                      (False, ("DDATA", 4), dict(at=0.7, label="d4"))])
+    p.tick(6.0)
+    p.tick(36.0)
+    assert p.labels()[2:] == ["d3", "d4", "d5"]
+    assert p.send("DDATA", 6, at=37.0, label="d6") == ["d6"]
+    p.tick(45.0)
+    assert p.s.stats()["holds_started"] == 1 and state(p)["sequence_state"] == "strict"
+
+
+def test_another_loss_inside_the_hold_is_taken_as_received_too():
+    """Strict at the host that saw everything: messages 2 and 6 came; here neither did. Both holes are bridged."""
+    other, p = Run(), passive()
+    for r in (other, p):
+        born(r)
+    missed(other, p, [(True, ("DDATA", 2), dict(at=0.4, label="d2"))]
+           + [(False, ("DDATA", s), dict(at=0.4 + s / 10, label=f"d{s}")) for s in (3, 4, 5)]
+           + [(True, ("DDATA", 6), dict(at=1.0, label="d6"))]
+           + [(False, ("DDATA", s), dict(at=0.4 + s / 10, label=f"d{s}")) for s in (7, 8)])
+    p.tick(7.0)
+    p.tick(37.0)
+    assert p.labels() == [x for x in other.labels() if x not in ("d2", "d6")]
+    assert p.send("DDATA", 9, at=38.0, label="d9") == ["d9"]
+
+
+def test_a_repeated_ddeath_then_another_loss_keeps_the_off_by_one():
+    """Tahu's off-by-one after a drop lasts until the NBIRTH, across a hole in the held messages too."""
+    other, p = Run(), passive()
+    for r in (other, p):
+        born(r)
+    missed(other, p, [(True, ("DDATA", 2), dict(at=0.4, label="d2")),
+                      (False, ("DDEATH", 3), dict(at=0.5)),
+                      (False, ("DDEATH", 4), dict(at=0.6)),
+                      (False, ("DDATA", 5), dict(at=0.7, label="d5")),
+                      (True, ("DDATA", 6), dict(at=0.8, label="d6")),
+                      (False, ("DDATA", 7), dict(at=0.9, label="d7"))])
+    for r in (other, p):
+        r.tick(7.0)
+        r.tick(37.0)
+    assert p.labels() == [x for x in other.labels() if x not in ("d2", "d6")] == ["NBIRTH", "DBIRTH", "DDEATH:seq3"]
+
+
+def test_a_hold_started_during_tahus_off_by_one_keeps_it():
+    """Found by the Java Tahu comparison: M200's DBIRTH reached the other host only; its data comes after a repeated
+    DDEATH, when Tahu's check is one behind (the other host drops it): written after the limit it is dropped too."""
+    other, p = Run(), passive()
+    for r in (other, p):
+        born(r)
+    missed(other, p, [(True, ("DBIRTH", 2), dict(device="M200", at=0.2, label="m200 birth")),
+                      (False, ("NDATA", 3), dict(at=0.3, label="n3"))])
+    for r in (other, p):
+        r.tick(6.0)
+        r.tick(36.0)                                                              # p: n3 written after the limit
+        r.send("DDEATH", 4, at=37.0)
+        r.send("DDEATH", 5, at=37.1)                                              # a repeat: Tahu one behind from here
+        r.send("DDATA", 6, device="M200", at=37.2, label="m200")                  # p: unknown device: held
+        r.tick(68.0)
+    assert p.labels() == [x for x in other.labels() if x != "m200 birth"] == ["NBIRTH", "DBIRTH", "n3", "DDEATH:seq4"]
+
+
+def test_at_a_stop_the_held_go_through_strict_too():
+    other, p = Run(), passive()
+    for r in (other, p):
+        born(r)
+    missed(other, p, [(True, ("DDATA", 2), dict(at=0.4, label="d2")),
+                      (False, ("DDEATH", 3), dict(at=0.5)),
+                      (False, ("DDEATH", 4), dict(at=0.6))])
+    p.tick(6.0)
+    assert [_label(x) for x in p.s.close()] == ["DDEATH:seq3"]
+    assert p.s.stats()["held_written_at_stop"] == 1 and p.s.stats()["dropped_device_offline"] == 1
+
+
 # ----------------------------------------------------------------------------- the edges of C
 
 def test_an_ndeath_while_holding_drops_the_held_as_strict():
@@ -284,6 +443,19 @@ def test_an_ndeath_while_holding_drops_the_held_as_strict():
     s = p.s.stats()
     assert (s["held_dropped_at_ndeath"], s["held_written_after_limit"], s["dropped_node_offline"]) == (3, 0, 1)
     assert state(p)["sequence_state"] == "strict"
+
+
+def test_an_ndeath_whose_bdseq_needs_the_births_types_ends_the_hold():
+    """Code review #13: its bdSeq sent without a datatype (the NBIRTH gave it Int64): read as strict reads it."""
+    strict, p = Run(), passive()
+    untyped = [pb.Payload.Metric(name="bdSeq", datatype=0, long_value=0)]
+    for r in (strict, p):
+        gap(r)
+        r.tick(5.5)
+        r.send("NDEATH", at=6.0, metrics=untyped, label="death")
+        r.tick(60.0)
+    assert p.labels() == strict.labels() == ["NBIRTH", "DBIRTH", "d2"]
+    assert p.s.stats()["held_dropped_at_ndeath"] == 3 and state(p)["sequence_state"] == "strict"
 
 
 def test_an_ndeath_with_another_bdseq_doesnt_end_the_hold_and_isnt_written():
@@ -357,6 +529,43 @@ def test_everything_held_is_written_at_a_stop():
     assert Run().s.close() == []                                                  # strict: nothing written (dropped)
 
 
+def test_an_error_releasing_one_edge_node_keeps_the_rows_of_the_others(monkeypatch):
+    """Code review #5: a sequencing error in a tick lost the rows already released in it (their holds gone). Now each
+    edge node on its own; the failing message is written as received (as on arrival), counted."""
+    r = passive()
+    for edge in ("Line A", "Line B"):
+        r.send("NBIRTH", 0, bdseq=0, edge=edge, at=0.0, label=f"NBIRTH {edge}")
+        r.send("DDATA", 2, edge=edge, at=0.1, label=f"d2 {edge}")                # seq 1 missing: held
+    r.tick(5.5)
+    assert r.s.stats()["edge_nodes_holding"] == 2
+    original = Sequencer._typed
+
+    def broken(self, o):
+        if o.topic.edge_node_id == "Line A":
+            raise RuntimeError("a bug")
+        return original(self, o)
+    monkeypatch.setattr(Sequencer, "_typed", broken)
+    r.tick(35.5)
+    assert sorted(r.labels()[2:]) == ["d2 Line A", "d2 Line B"]
+    assert r.s.counters["sequence_errors"] == 1 and r.s.stats()["edge_nodes_holding"] == 0
+
+
+def test_an_error_at_one_edge_nodes_reorder_timeout_doesnt_stop_the_others():
+    calls = []
+
+    def request(group, edge):
+        calls.append(edge)
+        if edge == "Line A":
+            raise RuntimeError("publish failed")
+    r = Run()
+    r.s._request = request
+    for edge in ("Line A", "Line B"):
+        r.send("NBIRTH", 0, bdseq=0, edge=edge, at=0.0)
+        r.send("DDATA", 2, edge=edge, at=0.1)
+    r.tick(5.5)
+    assert sorted(calls) == ["Line A", "Line B"] and r.s.counters["sequence_errors"] == 1
+
+
 # ----------------------------------------------------------------------------- no requests, settings, state
 
 def test_strict_passive_never_asks_for_a_rebirth_but_decides_as_strict():
@@ -380,8 +589,9 @@ def test_the_operators_request_doesnt_count_for_the_decisions():
     assert r.s.stats()["rebirth_requests_rate_limited"] == 0 and state(r)["changed_by"] == "reorder timeout"
 
 
-@pytest.mark.parametrize("seconds", [0, -1])
-def test_the_limit_must_be_positive(seconds):
+@pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan"), True])
+def test_the_limit_must_be_positive_and_finite(seconds):
+    """Code review #12: an infinite limit (YAML's .inf) would hold for good."""
     with pytest.raises(ValueError, match="passive_hold_seconds"):
         Sequencer(sequence_handling=STRICT_PASSIVE, passive_hold_seconds=seconds)
 

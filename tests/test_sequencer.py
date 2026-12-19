@@ -356,6 +356,76 @@ def test_block_auto_rebirth_decides_but_sends_nothing():
     assert not r.requests and s["rebirth_requests"] == 1 and s["rebirth_requests_blocked"] == 1
 
 
+def gap_logs(caplog, **settings):
+    caplog.set_level("INFO", logger="sparkplug_connector.sparkplug.sequencer")
+    r = Run(**settings)
+    born(r)
+    r.send("DDATA", 3, at=0.2)
+    r.tick(5.5)
+    return r, [m for m in caplog.messages if "no seq 2" in m]
+
+
+def test_the_timeout_log_says_a_rebirth_was_requested_only_when_one_was(caplog):
+    """Code review #4: "dropped, rebirth requested" said even when nothing was sent."""
+    r, logs = gap_logs(caplog)
+    assert len(r.requests) == 1 and logs == ["[sparkplug] Plant1/Line A: no seq 2 for 5000 ms: 1 held messages dropped, "
+                                             "rebirth requested"]
+
+
+def test_the_timeout_log_says_why_no_rebirth_request_was_sent(caplog):
+    _, logs = gap_logs(caplog, block_auto_rebirth=True)
+    assert len(logs) == 1 and logs[0].endswith("1 held messages dropped, rebirth request not sent: blocked "
+                                               "(block_auto_rebirth)")
+
+
+def test_the_timeout_log_says_when_the_mqtt_server_refused_the_requests(caplog):
+    """The source's callback says why it sent nothing (on_rebirth_refused: strict: no more NCMDs)."""
+    caplog.set_level("INFO", logger="sparkplug_connector.sparkplug.sequencer")
+    r = Run()
+    r.s._request = lambda g, e: "refused by the MQTT server"
+    born(r)
+    r.send("DDATA", 3, at=0.2)
+    r.tick(5.5)
+    assert [m for m in caplog.messages if "no seq 2" in m][0].endswith(
+        "rebirth request not sent: refused by the MQTT server")
+
+
+def test_a_rate_limited_request_isnt_logged_as_requested(caplog):
+    caplog.set_level("INFO", logger="sparkplug_connector.sparkplug.sequencer")
+    r = Run(reorder_timeout_ms=2000)
+    born(r)
+    r.send("DDATA", 2, device="M200", at=0.5)                                    # unknown device: a request at 0.5
+    r.send("DDATA", 4, at=0.6)                                                    # 3 missing: held
+    r.tick(3.0)
+    assert len(r.requests) == 1
+    assert any(m.endswith("1 held messages dropped, no rebirth request: the last one was less than 5 s ago")
+               for m in caplog.messages), caplog.messages
+
+
+def test_in_keep_all_the_timeout_log_doesnt_say_dropped(caplog):
+    """PLAN Phase 31's todo (with code review #4): keep_all wrote those rows."""
+    _, logs = gap_logs(caplog, sequence_handling=KEEP_ALL)
+    assert logs == ["[sparkplug] Plant1/Line A: no seq 2 for 5000 ms: 1 messages out of seq order (written: keep_all; "
+                    "strict would drop them), rebirth requested"]
+
+
+def test_a_timeout_line_that_sent_no_request_is_logged_once_a_minute_per_edge_node(caplog):
+    """An edge node that can't come back (no requests) times out every 5 s: one INFO line a minute, the rest DEBUG."""
+    caplog.set_level("DEBUG", logger="sparkplug_connector.sparkplug.sequencer")
+    r = Run(block_auto_rebirth=True)
+    born(r)
+    r.send("DDATA", 3, at=0.2)                                                    # 2 missing
+    for i in range(1, 14):                                                        # the old session goes on, held
+        r.send("DDATA", 3 + i, at=5.6 * i)
+        r.tick(5.6 * i + 5.5)
+    info = [x.getMessage() for x in caplog.records if x.levelname == "INFO" and "no seq" in x.getMessage()]
+    debug = [x.getMessage() for x in caplog.records if x.levelname == "DEBUG" and "no seq" in x.getMessage()]
+    assert len(info) == 2 and len(debug) == 11
+    assert info[0].endswith("rebirth request not sent: blocked (block_auto_rebirth)")
+    assert info[1].endswith("rebirth request not sent: blocked (block_auto_rebirth); 10 more like it in the last "
+                            "60 s at DEBUG")
+
+
 def test_the_timeout_is_a_setting():
     r = Run(reorder_timeout_ms=2000)
     born(r)

@@ -350,6 +350,9 @@ async def test_the_page_refuses_strict_passive_settings_the_source_cant_use(page
     for extra in [{"sequence_handling": "strict_passiv"}, {"sequence_handling": "strict_passive", "passive_hold_seconds": 0},
                   {"sequence_handling": "strict_passive", "passive_hold_seconds": -5},
                   {"sequence_handling": "strict_passive", "passive_hold_seconds": "soon"},
+                  {"sequence_handling": "strict_passive", "passive_hold_seconds": "inf"},
+                  {"sequence_handling": "strict_passive", "passive_hold_seconds": "Infinity"},
+                  {"sequence_handling": "strict_passive", "passive_hold_seconds": "nan"},
                   {"sequence_handling": "strict_passive", "passive_hold_seconds": True}]:
         async with http.put("/api/sources/sp", json={"name": "sp", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883",
                                                      "enabled": True, **extra}) as r:

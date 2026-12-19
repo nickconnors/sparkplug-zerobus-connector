@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
 import aiomqtt
@@ -272,6 +273,18 @@ def test_messages_between_an_ncmd_and_the_lost_connection_still_count_as_a_refus
     assert client._refusals == 2 and client.rebirth_refused and client.sequence_handling == "keep_all"
 
 
+def test_after_the_refusal_the_sequencer_is_told_why_no_ncmd_is_sent():
+    """Code review #4: on_rebirth_refused: strict sends no more NCMDs; the decisions' log says so."""
+    client = source("mqtt://127.0.0.1:1883", [], on_rebirth_refused="strict")
+    assert client._request_rebirth(GROUP, EDGE) == "not connected"
+    for strike in (1, 2):
+        client._ncmd_at = time.monotonic()
+        client._connection_lost()
+    assert client.rebirth_refused
+    assert re.fullmatch(r"the MQTT server refused this source's NCMDs \(the ERROR at \d\d:\d\d:\d\d UTC\)",
+                        client._request_rebirth(GROUP, EDGE))
+
+
 def test_a_connection_lost_long_after_an_ncmd_is_not_a_refusal():
     client = source("mqtt://127.0.0.1:1883", [])
     client._ncmd_at = time.monotonic() - sparkplug_client.REFUSED_WITHIN_S - 1
@@ -336,6 +349,14 @@ def test_a_sequencing_error_keeps_the_row_and_the_subscription(monkeypatch):
     monkeypatch.setattr(client.sequencer, "on_message", broken)
     client.handle_message(DEVICE.format("DDATA"), msg(3), 0)
     assert len(rows) == 1 and client.stats()["sequence_errors"] == 1
+
+
+def test_the_sequencers_own_errors_count_as_sequence_errors():
+    """Code review #5: an error in the timer's decisions (a hold's release, a reorder timeout) is counted too."""
+    client = source("mqtt://127.0.0.1:1883", [])
+    client.sequencer.counters["sequence_errors"] += 2
+    client.handle_message(DEVICE.format("DDATA"), b"\xff", 0)          # undecodable: a skip, not an error
+    assert client.stats()["sequence_errors"] == 2
 
 
 # ----------------------------------------------------------------------------- the bridge's health
@@ -446,8 +467,10 @@ def test_the_hold_limit_setting():
                   passive_hold_seconds="").sequencer.hold_s == 30.0
     assert source("mqtt://127.0.0.1:1883", [], sequence_handling="strict_passive",
                   passive_hold_seconds="12.5").sequencer.hold_s == 12.5
-    for bad in (0, -1, "soon"):
-        with pytest.raises(ValueError):
+    assert source("mqtt://127.0.0.1:1883", [], sequence_handling="strict_passive",
+                  passive_hold_seconds=0.5).sequencer.hold_s == 0.5
+    for bad in (0, -1, "soon", float("inf"), ".inf", "inf", "Infinity", "nan", True):     # code review #12: finite
+        with pytest.raises(ValueError, match="passive_hold_seconds"):
             source("mqtt://127.0.0.1:1883", [], sequence_handling="strict_passive", passive_hold_seconds=bad)
 
 

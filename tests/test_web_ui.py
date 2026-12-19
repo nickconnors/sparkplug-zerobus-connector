@@ -50,6 +50,15 @@ def test_every_page_script_and_component_exists():
         assert f"Alpine.data('{component}'" in (UI_DIR / "js" / scripts[2]).read_text(), name
 
 
+def test_every_state_dot_the_pages_use_is_styled():
+    """Code review #15: the edge nodes page still had an "Unknown" state (dot-off, never styled) from a removed mode."""
+    css = (UI_DIR / "css" / "app.css").read_text()
+    used = set()
+    for f in list(UI_DIR.glob("*.html")) + list((UI_DIR / "js").glob("*.js")):
+        used |= set(re.findall(r"\bdot-[a-z]+\b", f.read_text()))
+    assert used and all(f".{c} " in css or f".{c}{{" in css for c in used), sorted(used)
+
+
 @pytest.mark.parametrize("path", ["/css/app.css", "/js/api.js", "/js/login.js", "/vendor/pico.min.css",
                                   "/img/favicon.svg", "/", "/settings.html", "/static/login.html"])
 async def test_the_page_and_its_files_are_checked_for_changes_on_every_load(page, path):
