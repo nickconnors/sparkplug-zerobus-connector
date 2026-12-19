@@ -13,6 +13,7 @@ document.addEventListener('alpine:init', () => {
       target_table: '', ca_cert_path: '', client_cert_path: '', client_key_path: '', check_hostname: true,
       primary_host_id: '', state_format: 'v3', offline_after_seconds: '', online_after_seconds: '',
       sequence_handling: 'strict', sequence_reordering_timeout: '', block_auto_rebirth: false, passive_hold_seconds: '',
+      on_rebirth_refused: 'keep_all',
       nbirth_enabled: false, warehouse_id: '', procedures: '', schema_prefix: '', check_views: true, enabled: true,
     };
   }
@@ -157,6 +158,7 @@ document.addEventListener('alpine:init', () => {
       f.state_format = text(source.state_format) || 'v3';
       f.sequence_handling = text(source.sequence_handling) || 'strict';
       f.block_auto_rebirth = flag(source.block_auto_rebirth, false);
+      f.on_rebirth_refused = text(source.on_rebirth_refused) || 'keep_all';
       f.enabled = flag(source.enabled, true);
       f.topics = this.topics(source).slice();
       const sec = source.security || {};
@@ -193,6 +195,9 @@ document.addEventListener('alpine:init', () => {
         offline_after_seconds: num(f.offline_after_seconds), online_after_seconds: num(f.online_after_seconds),
         sequence_handling: f.sequence_handling, sequence_reordering_timeout: num(f.sequence_reordering_timeout),
         block_auto_rebirth: f.block_auto_rebirth, passive_hold_seconds: num(f.passive_hold_seconds), enabled: f.enabled,
+        // the default (keep_all) isn't written into a file that doesn't have the key
+        on_rebirth_refused: f.on_rebirth_refused === 'keep_all' && !(this.original && this.original.on_rebirth_refused)
+          ? '' : f.on_rebirth_refused,
       };
       if (!this.editing) {
         Object.keys(body).forEach((k) => { if (body[k] === '') delete body[k]; });

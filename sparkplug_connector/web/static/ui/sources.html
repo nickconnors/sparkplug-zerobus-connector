@@ -184,7 +184,22 @@
             </div>
             <div>
               <label class="switch"><input type="checkbox" role="switch" x-model="form.block_auto_rebirth"> Block automatic rebirth requests</label>
-              <small class="muted">With keep_all (strict needs the rebirths); strict_passive sends none anyway.</small>
+              <small class="muted">With strict: after a gap an edge node's data is dropped until it rebirths by
+                itself. strict_passive sends none anyway.</small>
+            </div>
+          </div>
+          <div class="grid3" x-show="form.sequence_handling === 'strict'">
+            <div>
+              <label for="s-refused">If rebirth requests are refused</label>
+              <select id="s-refused" x-model="form.on_rebirth_refused">
+                <option value="keep_all">keep_all: a row for every message</option>
+                <option value="strict_passive">strict_passive: rely on another host's rebirths</option>
+                <option value="strict">strict: stay strict (drops until a rebirth)</option>
+              </select>
+            </div>
+            <div class="span2">
+              <small class="muted">When the MQTT server refuses this source's rebirth requests (NCMD: the user lacks
+                publish rights on spBv1.0/+/NCMD/+), it sends no more and goes on this way until it restarts.</small>
             </div>
           </div>
           <div class="grid3" x-show="form.sequence_handling === 'strict_passive'">

@@ -166,6 +166,29 @@ async def test_strict_passive_is_chosen_with_its_hold_limit_in_the_dialog(tab):
     assert await t.input_value("#s-seq") == "strict_passive" and await t.input_value("#s-hold") == "45"
 
 
+async def test_strict_s_fallback_for_refused_rebirths_is_chosen_in_the_dialog(tab):
+    t, path, _ = tab
+    await t.goto("/sources.html")
+    await t.click("text=Add source")
+    await t.fill("#s-name", "fallback")
+    await t.fill("#s-endpoint", "mqtt://broker.example:1883")
+    assert await t.locator("#s-refused").is_visible() and await t.input_value("#s-refused") == "keep_all"
+    await t.select_option("#s-seq", "keep_all")
+    await t.locator("#s-refused").wait_for(state="hidden")                   # strict only
+    await t.select_option("#s-seq", "strict")
+    await t.select_option("#s-refused", "strict_passive")
+    await t.click("dialog[open] footer >> text=Save")
+    await t.wait_for_selector("td >> text=fallback")
+    assert saved(path)["fallback"]["on_rebirth_refused"] == "strict_passive" and t.errors == []
+    # the default isn't written into the file
+    await t.click("text=Add source")
+    await t.fill("#s-name", "plain")
+    await t.fill("#s-endpoint", "mqtt://broker.example:1883")
+    await t.click("dialog[open] footer >> text=Save")
+    await t.wait_for_selector("td >> text=plain")
+    assert "on_rebirth_refused" not in saved(path)["plain"]
+
+
 async def test_edge_nodes_of_a_strict_passive_source_show_their_rows(tab):
     t, _, bridge = tab
     bridge.clients["sp"].nodes = [

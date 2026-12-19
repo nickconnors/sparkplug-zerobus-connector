@@ -323,7 +323,7 @@ async def test_the_page_refuses_a_state_format_or_seconds_the_source_cant_use(pa
     for field, value in [("state_format", "v4"), ("offline_after_seconds", "soon"), ("online_after_seconds", -1),
                          ("sequence_handling", "drop"), ("sequence_reordering_timeout", 0),
                          ("sequence_reordering_timeout", "soon"), ("block_auto_rebirth", "maybe"),
-                         ("block_auto_rebirth", True)]:                # needs keep_all
+                         ("on_rebirth_refused", "drop"), ("on_rebirth_refused", True)]:
         async with http.put("/api/sources/sp", json={"name": "sp", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883",
                                                      "enabled": True, field: value}) as r:
             assert r.status == 400, (field, await r.text())
@@ -369,6 +369,29 @@ async def test_the_page_saves_strict_passive_and_the_source_uses_it(page, starte
     used = bridge.clients["sp"].config
     seq = SparkplugClient("sp", "mqtt://localhost:1883", used, on_record=lambda r: None).sequencer
     assert (seq.mode, seq.hold_s) == ("strict_passive", 45.0)
+
+
+@pytest.mark.parametrize("fallback", ["keep_all", "strict_passive", "strict"])
+async def test_the_page_saves_the_fallback_for_refused_rebirths_and_the_source_uses_it(page, started, fallback):
+    http, path, bridge = page
+    async with http.put("/api/sources/sp", json={"name": "sp", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883",
+                                                 "enabled": True, "sequence_handling": "strict",
+                                                 "on_rebirth_refused": fallback}) as r:
+        assert r.status == 200, await r.text()
+    saved = next(x for x in yaml.safe_load(path.read_text())["sources"] if x["name"] == "sp")
+    assert saved["on_rebirth_refused"] == fallback
+    client = SparkplugClient("sp", "mqtt://localhost:1883", bridge.clients["sp"].config, on_record=lambda r: None)
+    assert client.on_rebirth_refused == fallback
+
+
+async def test_the_page_accepts_strict_without_rebirth_requests(page, started):
+    http, path, bridge = page
+    async with http.put("/api/sources/sp", json={"name": "sp", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883",
+                                                 "enabled": True, "sequence_handling": "strict",
+                                                 "block_auto_rebirth": True}) as r:
+        assert r.status == 200, await r.text()
+    saved = next(x for x in yaml.safe_load(path.read_text())["sources"] if x["name"] == "sp")
+    assert (saved["sequence_handling"], saved["block_auto_rebirth"]) == ("strict", True)
 
 
 async def test_a_source_that_fails_to_start_with_its_new_settings_runs_on_with_the_old(page, started, monkeypatch):

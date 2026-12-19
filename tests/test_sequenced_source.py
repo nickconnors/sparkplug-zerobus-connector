@@ -301,10 +301,16 @@ async def test_an_ncmd_the_connection_outlives_starts_the_count_again(broker, mo
 
 # ----------------------------------------------------------------------------- settings and errors
 
-def test_block_auto_rebirth_needs_keep_all():
-    with pytest.raises(ValueError, match="needs sequence_handling: keep_all"):
-        source("mqtt://127.0.0.1:1883", [], block_auto_rebirth=True)
-    assert source("mqtt://127.0.0.1:1883", [], block_auto_rebirth=True, sequence_handling="keep_all").block_auto_rebirth
+def test_strict_with_block_auto_rebirth_is_allowed_with_a_warning(caplog):
+    """No rebirth requests in strict: an edge node's data is dropped after a gap until it rebirths by itself."""
+    with caplog.at_level(logging.WARNING):
+        client = source("mqtt://127.0.0.1:1883", [], block_auto_rebirth=True)
+    assert client.sequencer.mode == "strict" and client.block_auto_rebirth
+    assert "block_auto_rebirth" in caplog.text and "strict_passive" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        source("mqtt://127.0.0.1:1883", [], block_auto_rebirth=True, sequence_handling="keep_all")
+    assert "block_auto_rebirth" not in caplog.text
 
 
 def test_a_timeout_of_0_is_refused_and_empty_is_the_default():
@@ -478,5 +484,78 @@ async def test_the_health_and_the_edge_nodes_show_strict_passive(broker):
         assert (nodes["Line A"]["sequence_state"], nodes["Line A"]["held"]) == ("holding", 1)
         assert nodes["Line A"]["holding_since_iso"].endswith("Z")
         assert (nodes["Line B"]["sequence_state"], nodes["Line B"]["online"], nodes["Line B"]["since_iso"][-1]) == ("keeping", None, "Z")
+    finally:
+        await bridge.stop()
+
+
+# ----------------------------------------------------------------------------- on_rebirth_refused (strict's fallback)
+
+@pytest.mark.parametrize("fallback, mode, says", [(None, "keep_all", "every message gets its row (keep_all)"),
+                                                  ("keep_all", "keep_all", "every message gets its row (keep_all)"),
+                                                  ("strict_passive", "strict_passive", "now strict_passive"),
+                                                  ("strict", "strict", "stays strict")])
+def test_refused_ncmds_switch_a_strict_source_to_its_fallback(caplog, fallback, mode, says):
+    config = {} if fallback is None else {"on_rebirth_refused": fallback}
+    client = source("mqtt://127.0.0.1:1883", [], **config)
+    assert client.stats()["on_rebirth_refused"] == (fallback or "keep_all")
+    with caplog.at_level(logging.ERROR):
+        for strike in (1, 2):
+            client._ncmd_at = time.monotonic()
+            client._connection_lost()
+    assert client.rebirth_refused and client.sequence_handling == mode and client.sequencer.mode == mode
+    assert says in caplog.text
+    assert client.stats()["sequence_handling"] == mode
+
+
+def test_the_fallback_doesnt_change_keep_all_or_strict_passive():
+    for handling in ("keep_all", "strict_passive"):
+        client = source("mqtt://127.0.0.1:1883", [], sequence_handling=handling, on_rebirth_refused="strict")
+        for strike in (1, 2):
+            client._ncmd_at = time.monotonic()
+            client._connection_lost()
+        assert client.rebirth_refused and client.sequencer.mode == handling
+
+
+@pytest.mark.parametrize("bad", ["drop", "keep", 1])
+def test_the_fallback_must_be_a_mode(bad):
+    with pytest.raises(ValueError, match="on_rebirth_refused"):
+        source("mqtt://127.0.0.1:1883", [], on_rebirth_refused=bad)
+
+
+async def test_refused_ncmds_then_strict_passive_holds_a_gap_and_writes_it_after_the_limit(broker):
+    _, port = broker
+    rows: list = []
+    async with RefusingProxy(port) as proxy:
+        client = source(f"mqtt://127.0.0.1:{proxy.port}", rows, on_rebirth_refused="strict_passive",
+                        passive_hold_seconds=0.6)
+        task = await running(client)
+        async with Edge(port) as edge:
+            await edge.publish(session(2, 4))
+            await wait_for(lambda: task.done(), 5)                      # refused once
+            await client.stop()
+            task = await running(client)
+            await edge.publish(session(2, 4, edge="Line B"))
+            await wait_for(lambda: task.done(), 5)                      # refused twice: strict_passive from now
+            assert client.rebirth_refused and client.sequencer.mode == "strict_passive"
+            await client.stop()
+            task = await running(client)
+            before = len(rows)
+            await edge.publish(session(2, 4, edge="Line C"))
+            await wait_for(lambda: len(rows) - before == 4, 5)          # DDATA 4 held, then written
+            assert proxy.refused == 2 and not task.done() and not edge.ncmds
+            assert client.stats()["held_written_after_limit"] >= 1
+        await stopped(client, task)
+
+
+async def test_the_health_shows_the_fallback(broker):
+    endpoint, _ = broker
+    bridge = Bridge({"sources": [{"name": "chariot", "protocol": "sparkplug", "endpoint": endpoint, "client_id": "fallback-health",
+                                  "on_rebirth_refused": "strict_passive"}],
+                     "zerobus": {"enabled": False}, "backpressure": {}})
+    await bridge.start()
+    try:
+        await wait_for(lambda: "chariot" in bridge.clients and bridge.clients["chariot"].subscribed.is_set())
+        h = bridge.sparkplug_health()["chariot"]
+        assert (h["sequence_handling"], h["on_rebirth_refused"], h["rebirth_refused"]) == ("strict", "strict_passive", False)
     finally:
         await bridge.stop()

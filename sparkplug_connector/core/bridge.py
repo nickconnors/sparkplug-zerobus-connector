@@ -839,7 +839,8 @@ class Bridge:
                 'rebirth_requests_blocked': s['rebirth_requests_blocked'],
                 'rebirth_requests_failed': s['rebirth_requests_failed'],
                 'rebirth_requests_not_sent_refused': s['rebirth_requests_not_sent_refused'],
-                'rebirth_refused': s['rebirth_refused'], 'block_auto_rebirth': s['block_auto_rebirth'],
+                'rebirth_refused': s['rebirth_refused'], 'on_rebirth_refused': s['on_rebirth_refused'],
+                'block_auto_rebirth': s['block_auto_rebirth'],
                 'duplicate_aliases': s['duplicate_aliases'], 'sequence_errors': s['sequence_errors'],
             }
             # strict_passive: the hold limit, the edge nodes keeping / strict / holding, what was held and what became of it

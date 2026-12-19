@@ -65,7 +65,7 @@ def test_the_example_documents_the_sequence_settings_with_their_defaults():
 
     source = ConfigLoader(config_path=EXAMPLE).load_raw()["sources"][0]
     assert (source["sequence_handling"], source["sequence_reordering_timeout"], source["block_auto_rebirth"],
-            source["passive_hold_seconds"]) == ("strict", 5000, False, 30)
+            source["passive_hold_seconds"], source["on_rebirth_refused"]) == ("strict", 5000, False, 30, "keep_all")
     assert "strict_passive" in EXAMPLE.read_text()
     seq = SparkplugClient("s", "mqtt://localhost:1883", {**source, "sequence_handling": "strict_passive"},
                           on_record=lambda r: None).sequencer

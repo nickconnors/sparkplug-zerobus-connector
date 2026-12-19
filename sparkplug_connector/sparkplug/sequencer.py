@@ -34,9 +34,9 @@ A port of the decisions of Tahu 1.0.21's host library (the classes above), quirk
 
 ``strict``: the rows are those Tahu hands on, in its order (a held row's ``inserted_at`` is when it is released).
 ``keep_all``: every message gets its row at once; the same decisions run alongside, for the rebirth requests and
-counted drops. Strict needs rebirth requests (only a rebirth ends an edge node's drops), so a source that can't send
-them runs ``keep_all`` (``keep_all_from_now``). No I/O: ``now`` (monotonic seconds) is passed in, and the rebirth
-requests go to a callback.
+counted drops. Strict needs rebirth requests (only a rebirth ends an edge node's drops), so a source whose requests
+are refused switches to ``keep_all`` (``keep_all_from_now``), to ``strict_passive`` (``passive_from_now``) or stays
+strict, as configured. No I/O: ``now`` (monotonic seconds) is passed in, and the rebirth requests go to a callback.
 
 ``strict_passive``: strict for a connector next to another host application that asks for the rebirths (this one sends
 no automatic request; the decisions run and are counted as blocked). Per edge node:
@@ -314,6 +314,26 @@ class Sequencer:
             for seq in sorted(q.held, key=lambda s: (s - q.expected) % 256):
                 typed = self._typed(q.held[seq])
                 rows.append(q.held[seq].row if typed is None else typed[2])
+        return rows
+
+    def passive_from_now(self) -> list[RawRow]:
+        """Switch a strict sequencer to ``strict_passive`` (its rebirth requests were refused; another host is to ask):
+        no more requests; what it held for edge nodes never born gets its rows now (they are keeping from here), and a
+        gap in progress is held for the NBIRTH from its timeout on. An edge node an NDEATH took offline keeps that
+        NDEATH for the timeout rule."""
+        if self.mode != STRICT:
+            return []
+        self.mode, self.block_auto_rebirth = STRICT_PASSIVE, True
+        rows: list[RawRow] = []
+        for key, q in self._queues.items():
+            node = self._nodes.get(key)
+            if node is None and q.held:
+                held = sorted(q.held.values(), key=lambda o: o.row.inserted_at)
+                q.held.clear()
+                for o in held:
+                    rows += self._keep(o, key)
+            elif node is not None and not node.online and node.changed_by == "NDEATH" and node.since is not None:
+                self._died[key] = node.since
         return rows
 
     # ------------------------------------------------------------------ 1. reordering (SequenceReorderManager)

@@ -35,7 +35,7 @@ to run the connector:
 |---|---|---|
 | Edge setting | MQTT Transmission's Primary Host ID = the connector's `primary_host_id`, store and forward on | nothing to change |
 | Connector down, or Databricks unreachable | the edges buffer and send the backlog (flagged historical) once it is ONLINE again: nothing lost | messages published meanwhile are lost |
-| Start | the edges rebirth when it goes ONLINE | it asks each edge node it finds publishing for a rebirth (NCMD, ~5 s after its first message; the MQTT user needs publish rights on `spBv1.0/+/NCMD/+`), unless `block_auto_rebirth: true` (with `sequence_handling: keep_all`) or `sequence_handling: strict_passive` |
+| Start | the edges rebirth when it goes ONLINE | it asks each edge node it finds publishing for a rebirth (NCMD, ~5 s after its first message; the MQTT user needs publish rights on `spBv1.0/+/NCMD/+`), unless `block_auto_rebirth: true` or `sequence_handling: strict_passive` |
 | Other hosts | while the connector is OFFLINE, MQTT Transmission **disconnects from the MQTT server for every subscriber**, not only for the connector | no effect on anything else |
 
 MQTT Transmission has **one** primary host per transmitter. If another application is already its primary
@@ -55,7 +55,8 @@ rebirth requests and relies on the other host's: each edge node gets a row for e
 since the connector started; from then on the rows are strict's, and after a gap the edge node's messages are held
 for up to `passive_hold_seconds` (30) waiting for the NBIRTH the other host asks for (dropped then, as that host
 drops them; written if none comes, as only the connector saw the gap). Go back to `strict` once the MQTT user may
-publish on `spBv1.0/+/NCMD/+`, and before that other host is retired. Details and the remaining differences:
+publish on `spBv1.0/+/NCMD/+`, and before that other host is retired. A `strict` source whose rebirth requests turn
+out to be refused can fall back to it too (`on_rebirth_refused: strict_passive`; the default is `keep_all`). Details and the remaining differences:
 [the Sparkplug reference](sparkplug_connector/sparkplug/README.md#strict_passive-next-to-another-host-application-that-requests-the-rebirths).
 
 ## Quick start

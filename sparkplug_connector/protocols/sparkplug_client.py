@@ -15,10 +15,11 @@ In both modes, rows and rebirth requests follow Eclipse Tahu's host decisions (`
 ``sequence_handling`` (``strict``: messages in ``seq`` order, an edge node's dropped after a gap until its rebirth;
 ``keep_all``: every message; ``strict_passive``: strict next to another host application that asks for the rebirths,
 none sent from here, ``passive_hold_seconds`` the wait for its NBIRTH), ``sequence_reordering_timeout`` (ms) and
-``block_auto_rebirth`` (with ``keep_all``; ``strict_passive`` sends none anyway; strict needs the rebirths). A rebirth
-request is an NCMD on ``spBv1.0/<group>/NCMD/<edge node>`` (the MQTT user needs publish rights there); if the server
-closes the connection right after one twice in a row (Chariot's answer to a refused publish), the source sends no more
-until it restarts, and a ``strict`` source writes every message (``keep_all``).
+``block_auto_rebirth`` (no automatic requests; with strict a warning: an edge node's data is then dropped after a gap
+until it rebirths by itself). A rebirth request is an NCMD on ``spBv1.0/<group>/NCMD/<edge node>`` (the MQTT user needs
+publish rights there); if the server closes the connection right after one twice in a row (Chariot's answer to a
+refused publish), the source sends no more until it restarts, and a ``strict`` source goes on as
+``on_rebirth_refused`` says: ``keep_all`` (every message, the default), ``strict_passive`` or ``strict``.
 An operator can also ask an edge node for a rebirth (``request_rebirth``: the same NCMD, sent at once; not an automatic
 request, so ``block_auto_rebirth`` doesn't stop it).
 """
@@ -99,9 +100,15 @@ class SparkplugClient(ProtocolClient):
         self.sequencer = Sequencer(self.sequence_handling, timeout_ms, self.block_auto_rebirth, self._request_rebirth,
                                    source_name, passive_hold_seconds=_seconds(config.get("passive_hold_seconds"),
                                                                               DEFAULT_PASSIVE_HOLD_S))
+        fallback = config.get("on_rebirth_refused")       # a strict source's mode once its NCMDs are refused
+        self.on_rebirth_refused = KEEP_ALL if fallback is None or str(fallback).strip() == "" else str(fallback).strip().lower()
+        if isinstance(fallback, bool) or self.on_rebirth_refused not in (KEEP_ALL, STRICT_PASSIVE, STRICT):
+            raise ValueError(f"on_rebirth_refused must be keep_all, strict_passive or strict, not {fallback!r}")
         if self.block_auto_rebirth and self.sequence_handling == STRICT:
-            raise ValueError("block_auto_rebirth: true needs sequence_handling: keep_all or strict_passive (strict drops "
-                             "an edge node's messages after a gap until its rebirth, which it then never asks for)")
+            logger.warning("[%s] sequence_handling: strict with block_auto_rebirth: true: no rebirth requests, so after "
+                           "a gap an edge node's messages are dropped until it rebirths by itself or another host asks "
+                           "for it. Next to another host application that requests rebirths, strict_passive drops only "
+                           "what that host drops", source_name)
         if self.sequence_handling == STRICT_PASSIVE:
             logger.warning("[%s] sequence_handling: strict_passive: this source sends no rebirth requests and relies on "
                            "another Sparkplug host application asking for them (its rows then match that host's; held "
@@ -290,6 +297,7 @@ class SparkplugClient(ProtocolClient):
             "rebirth_requests_on_request": self.counters["rebirth_requests_on_request"],
             "rebirth_requests_failed": self.counters["rebirth_requests_failed"],
             "rebirth_refused": self.rebirth_refused,
+            "on_rebirth_refused": self.on_rebirth_refused,
             "rebirth_requests_not_sent_refused": self.counters["rebirth_requests_not_sent_refused"],
         }
 
@@ -365,13 +373,25 @@ class SparkplugClient(ProtocolClient):
                          "from this source until it restarts (strict_passive sends none of its own)",
                          self.source_name, self._refusals, user)
             return
-        if self.sequence_handling != KEEP_ALL:
-            self.sequence_handling = KEEP_ALL
-            self._emit(self.sequencer.keep_all_from_now())
-        logger.error("[%s] the MQTT server closed the connection right after a rebirth request (NCMD) %d times in a "
-                     "row: user %r may not publish on spBv1.0/<group>/NCMD/<edge node>. No more rebirth requests from "
-                     "this source until it restarts, and every message gets its row (keep_all): give the user publish "
-                     "rights on spBv1.0/+/NCMD/+", self.source_name, self._refusals, user)
+        refused = (f"[{self.source_name}] the MQTT server closed the connection right after a rebirth request (NCMD) "
+                   f"{self._refusals} times in a row: user {user!r} may not publish on spBv1.0/<group>/NCMD/<edge node>. "
+                   f"No more rebirth requests from this source until it restarts")
+        if self.sequence_handling == STRICT and self.on_rebirth_refused == STRICT_PASSIVE:
+            self.sequence_handling = STRICT_PASSIVE
+            self._emit(self.sequencer.passive_from_now())
+            logger.error("%s; on_rebirth_refused: the source is now strict_passive (it relies on another host "
+                         "application asking for rebirths; held messages are written after %g s without an NBIRTH): "
+                         "give the user publish rights on spBv1.0/+/NCMD/+", refused, self.sequencer.hold_s)
+        elif self.sequence_handling == STRICT and self.on_rebirth_refused == STRICT:
+            logger.error("%s; on_rebirth_refused: the source stays strict: after a gap an edge node's messages are "
+                         "dropped until it rebirths by itself or another host asks for it: give the user publish rights "
+                         "on spBv1.0/+/NCMD/+", refused)
+        else:
+            if self.sequence_handling != KEEP_ALL:
+                self.sequence_handling = KEEP_ALL
+                self._emit(self.sequencer.keep_all_from_now())
+            logger.error("%s, and every message gets its row (keep_all): give the user publish rights on "
+                         "spBv1.0/+/NCMD/+", refused)
 
     async def _tick(self) -> None:
         while True:

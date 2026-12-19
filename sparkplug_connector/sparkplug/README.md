@@ -116,7 +116,8 @@ sources:
     sequence_handling: strict              # strict: seq order, drops until the rebirth; keep_all: a row for every message;
                                            # strict_passive: strict, another host application requests the rebirths
     sequence_reordering_timeout: 5000      # ms to wait for a missing seq
-    block_auto_rebirth: false              # true: no rebirth requests (with keep_all; strict_passive sends none anyway)
+    block_auto_rebirth: false              # true: no rebirth requests (with strict: a warning; see below)
+    on_rebirth_refused: keep_all           # strict, its requests refused: keep_all, strict_passive or strict
     passive_hold_seconds: 30               # strict_passive: how long held messages wait for the other host's NBIRTH
     edge_node_schemas:                     # on NBIRTH: CALL <procedure>(prefix, group, edge, false)
       enabled: true
@@ -249,15 +250,25 @@ tested against Tahu's own classes. They hold as a plain subscriber and as primar
   publish therefore asks each edge node for a rebirth about 5 s after its first message. The MQTT user needs
   publish rights on `spBv1.0/+/NCMD/+`: Chariot closes the connection on a publish its ACL refuses, so when the
   connection is lost within 2 s of an NCMD twice in a row, the source sends no more until it restarts, logs an
-  ERROR naming the ACL and writes every message from then on (`keep_all`).
+  ERROR naming the ACL and goes on as `on_rebirth_refused` says:
+  - `keep_all` (the default): every message gets its row from then on (what strict held is written);
+  - `strict_passive`: as if configured so from then on (below): next to another host application that requests the
+    rebirths, its rows stay that host's; what strict held for edge nodes never born is written (they are keeping
+    from then on), a gap in progress is held for the NBIRTH, and an edge node strict set offline holds its data
+    instead of dropping it;
+  - `strict`: stays strict without requests: after a gap an edge node's messages are dropped until it rebirths by
+    itself or another host asks for it (Eclipse Tahu's rows, but data can be lost for long).
 - **On request:** an operator can ask an edge node for a rebirth (the web page's **Edge nodes**, or
   `POST /api/sources/<source>/rebirth` with `{"group_id": ..., "edge_node_id": ...}`; the start/stop
   permission): the same NCMD, sent at once (an automatic one for that edge node then waits the 5 s). It isn't an
   automatic request, so `block_auto_rebirth` doesn't stop it;
   after a refusal (above) none is sent. The connector sends no other commands: no DCMD and no metric writes.
 - **`keep_all`:** every message gets its row at once; the same decisions run alongside, so the rebirth requests are
-  the same and the health counts what strict would have dropped. `block_auto_rebirth: true` (no rebirth requests)
-  needs it (or `strict_passive`): strict ends an edge node's drops only with a rebirth.
+  the same and the health counts what strict would have dropped.
+- **`block_auto_rebirth: true`:** no automatic rebirth requests, in any mode. With `keep_all` nothing is lost; with
+  `strict` the source logs a WARNING at start: strict ends an edge node's drops only with a rebirth, so after a gap
+  its messages are dropped until it rebirths by itself or another host asks (next to such a host, `strict_passive`
+  drops only what that host drops); `strict_passive` sends none anyway.
 - **Compressed payloads** (GZIP/DEFLATE) are checked decompressed: Tahu's own checks read them as received, where
   only `seq` is outside, so a compressed birth would never pass.
 
@@ -325,7 +336,8 @@ reason: `gap_timeout`, `pruned_at_nbirth`, `replaced_seq`, `no_seq`, `unknown_no
 `unknown_device`, `device_offline`, `no_bdseq`, `bdseq_mismatch`, `seq_check`, `invalid_birth`, `undecodable`,
 `shutdown`; in `keep_all` what strict would drop; in `strict_passive` what it held and dropped), `rebirth_requests` (decided), `rebirth_requests_sent`,
 `..._rate_limited`, `..._blocked`, `..._failed` (not connected), `rebirth_requests_on_request` (the operator's), `..._not_sent_refused`, `rebirth_refused` (true
-once the MQTT server refused them), `block_auto_rebirth`, `duplicate_aliases`, `sequence_errors` (messages written
+once the MQTT server refused them), `on_rebirth_refused` (the setting; `sequence_handling` is the mode now, so after a
+refusal the fallback), `block_auto_rebirth`, `duplicate_aliases`, `sequence_errors` (messages written
 as received because the sequencing failed); with `strict_passive` also `passive_hold_seconds`, `edge_nodes_keeping`,
 `edge_nodes_strict`, `edge_nodes_holding`, `rows_kept_before_nbirth`, `holds_started`, `held_dropped_at_nbirth`,
 `held_dropped_at_ndeath`, `held_written_after_limit`, `held_written_at_cap`, `held_written_at_stop`
@@ -351,7 +363,8 @@ their state and role (primary host or plain subscriber), starts and stops them, 
 (asking before a delete): endpoint, username and password, client id, keep-alive, topics, target table, TLS files
 (CA, client certificate and key, from the **Certificates** page, and hostname checking), primary host id, STATE format,
 offline/online seconds, Rows (`sequence_handling`), Reordering timeout, Block auto rebirth, Hold limit
-(`passive_hold_seconds`, shown for `strict_passive`), and the NBIRTH call
+(`passive_hold_seconds`, shown for `strict_passive`), If rebirth requests are refused (`on_rebirth_refused`, shown
+for `strict`), and the NBIRTH call
 (switch, SQL warehouse, procedures, schema prefix, the views check). A save restarts the source and writes the file
 the connector was started with (`--config`): fields the dialog doesn't show and unchanged fields stay as written
 there, `${env:...}` placeholders included; the password is the name of an environment variable (saved as

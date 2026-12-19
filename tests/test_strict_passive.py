@@ -368,3 +368,45 @@ def test_strict_and_keep_all_dont_show_or_count_it():
         r = Run(sequence_handling=mode)
         born(r)
         assert "sequence_state" not in r.s.edge_nodes()[0] and "held_written_after_limit" not in r.s.stats()
+
+
+# ----------------------------------------------------------------------------- a strict source switched to it
+
+def test_a_strict_source_switched_to_strict_passive_keeps_and_holds_from_then_on():
+    """on_rebirth_refused: strict_passive. What strict held for edge nodes never born is written (keeping); a gap
+    in progress is held for the NBIRTH from the timeout on, not dropped."""
+    r = Run(clock=lambda: T0)                                                     # strict
+    r.send("DDATA", 7, edge="Line B", at=0.0, label="b7")                         # never born: held (strict)
+    gap(r)                                                                        # Line A: d4, d5 held
+    written = r.s.passive_from_now()
+    assert [_label(x) for x in written] == ["b7"]
+    assert r.s.mode == STRICT_PASSIVE and r.s.block_auto_rebirth
+    assert r.send("DDATA", 9, edge="Line B", at=0.5, label="b9") == ["b9"]         # keeping
+    r.tick(5.5)
+    assert state(r)["sequence_state"] == "holding" and r.s.stats()["messages_dropped"] == 0
+    r.tick(35.5)
+    assert r.labels()[-2:] == ["d4", "d5"] and r.s.stats()["rows_kept_before_nbirth"] == 2
+    assert r.s.passive_from_now() == []
+
+
+def test_after_the_switch_an_edge_node_strict_set_offline_holds_instead_of_dropping():
+    r = Run(clock=lambda: T0)
+    gap(r)
+    r.tick(5.5)                                                                   # strict: dropped, a request, offline
+    assert len(r.requests) == 1 and r.s.stats()["dropped_gap_timeout"] == 2
+    r.s.passive_from_now()
+    assert r.send("DDATA", 6, at=6.0, label="d6") == []
+    r.tick(11.5)                                                                  # held for the NBIRTH, no request
+    r.tick(41.5)
+    assert r.labels()[-1] == "d6" and r.s.stats()["held_written_after_limit"] == 1
+    assert len(r.requests) == 1
+
+
+def test_the_switch_remembers_an_ndeath_for_the_timeout_rule():
+    r = Run(clock=lambda: T0)
+    born(r, bdseq=4)
+    r.send("NDATA", 3, at=1.0, label="n3")                                        # held: seq 2 missing
+    r.send("NDEATH", bdseq=4, at=2.0, label="death")
+    r.s.passive_from_now()
+    r.tick(7.0)
+    assert r.s.stats()["holds_started"] == 0 and r.s.stats()["dropped_gap_timeout"] == 1

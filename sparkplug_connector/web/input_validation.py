@@ -307,7 +307,7 @@ def validate_source_config(config: Dict[str, Any]) -> Dict[str, Any]:
     # Validate optional fields (sparkplug/README.md)
     optional_fields = ['enabled', 'target_table', 'client_id', 'primary_host_id', 'state_format',
                        'offline_after_seconds', 'online_after_seconds', 'edge_node_schemas',
-                       'sequence_handling', 'sequence_reordering_timeout', 'block_auto_rebirth', 'passive_hold_seconds',
+                       'sequence_handling', 'sequence_reordering_timeout', 'block_auto_rebirth', 'passive_hold_seconds', 'on_rebirth_refused',
                        'username', 'password', 'keepalive', 'topics', 'security']
 
     for field in optional_fields:
@@ -400,9 +400,11 @@ def validate_source_config(config: Dict[str, Any]) -> Dict[str, Any]:
         validated['sequence_reordering_timeout'] = ms
     if 'block_auto_rebirth' in validated and not isinstance(validated['block_auto_rebirth'], bool):
         raise ValidationError(f"block_auto_rebirth: true or false, not {validated['block_auto_rebirth']!r}")
-    if validated.get('block_auto_rebirth') is True and handling in ('', 'strict'):
-        raise ValidationError("Block auto rebirth needs Rows: keep_all or strict_passive (strict drops an edge node's "
-                              "messages after a gap until its rebirth)")
+    fallback = validated.get('on_rebirth_refused')
+    if fallback is not None and fallback != '':
+        if not isinstance(fallback, str) or fallback.strip().lower() not in ('keep_all', 'strict_passive', 'strict'):
+            raise ValidationError(f"If rebirth requests are refused: keep_all, strict_passive or strict, not {fallback!r}")
+        validated['on_rebirth_refused'] = fallback.strip().lower()
     hold = validated.get('passive_hold_seconds')
     if hold is not None and hold != '':
         try:
