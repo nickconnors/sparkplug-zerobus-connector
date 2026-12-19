@@ -72,6 +72,24 @@ def test_the_example_documents_the_sequence_settings_with_their_defaults():
     assert (seq.mode, seq.hold_s, seq.timeout_s) == ("strict_passive", 30.0, 5.0)
 
 
+def test_every_setting_of_the_example_is_in_the_configuration_reference():
+    """docs/CONFIGURATION.md names every key of the example (the role names and group mappings are values)."""
+    doc = (EXAMPLE.parents[2] / "docs" / "CONFIGURATION.md").read_text()
+    missing = []
+
+    def walk(node, path):
+        for key, value in node.items():
+            here = f"{path}.{key}" if path else key
+            if not re.search(r"`[^`\n]*\b" + re.escape(key) + r"\b[^`\n]*`", doc):
+                missing.append(here)
+            if isinstance(value, dict) and key not in ("roles", "role_mappings", "source_targets"):
+                walk(value, here)
+    raw = ConfigLoader(config_path=EXAMPLE).load_raw()
+    walk({k: v for k, v in raw.items() if k != "sources"}, "")
+    walk(raw["sources"][0], "sources[]")
+    assert not missing, missing
+
+
 async def test_the_example_starts_no_source_and_opens_no_table(monkeypatch, tmp_path, started):  # noqa: F811
     bridge = core_bridge.Bridge(example(monkeypatch, tmp_path))
     await bridge.start()

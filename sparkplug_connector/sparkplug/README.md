@@ -97,6 +97,8 @@ service principal sees the schemas and views it owns: no further grant.
 
 ## Configuration
 
+A source's settings (every setting of the file, with its default: [docs/CONFIGURATION.md](../../docs/CONFIGURATION.md)):
+
 ```yaml
 sources:
   - name: chariot-sparkplug

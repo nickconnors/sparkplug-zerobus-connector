@@ -89,7 +89,7 @@ the grants for the NBIRTH call in the [Sparkplug README](sparkplug_connector/spa
 
 Edit [sparkplug_connector/config/config.yaml](sparkplug_connector/config/config.yaml), the connector's default
 configuration (or keep your own file anywhere and pass it with `--config`). It has one example source,
-`sparkplug-example`, switched off. In it:
+`sparkplug-example`, switched off. Every setting, its default and what it does: [docs/CONFIGURATION.md](docs/CONFIGURATION.md). In it:
 
 - under `zerobus:`, set `zerobus_endpoint` (`<workspace-id>.zerobus.<region>.cloud.databricks.com`),
   `default_target` (`workspace_host: https://<workspace>.cloud.databricks.com` and your table) and
@@ -310,8 +310,9 @@ web_ui:
   allowed_origins: [https://connector.plant.example.com]
 ```
 
-With the login on, set `oauth.redirect_uri` to the public URL (`https://connector.plant.example.com/login/callback`)
-and, when the proxy serves HTTPS, `authentication.session.secure: true`. In Docker, publish the port to the proxy
+With the login on, set `oauth.redirect_uri` to the public URL (`https://connector.plant.example.com/login/callback`).
+The session cookie has no `Secure` flag today (`authentication.session.secure` isn't read yet:
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md#keys-in-the-example-that-have-no-effect)). In Docker, publish the port to the proxy
 only (e.g. `-p 127.0.0.1:8001:8001` when the proxy runs on the same VM).
 
 ## Credentials
@@ -320,8 +321,7 @@ only (e.g. `-p 127.0.0.1:8001:8001` when the proxy runs on the same VM).
   environment (Docker: `-e NAME`, or `--env-file`). The page sets the variable's name, never a value.
 - **Encrypted store** (set up by hand only): `${credential:zerobus.client_secret}` in the file reads
   `~/.sparkplug_connector/credentials.enc` (Fernet, key from `CONNECTOR_MASTER_PASSWORD`;
-  `python -m sparkplug_connector.core.credential_manager store ...`). `CONNECTOR_ZEROBUS_CLIENT_ID` /
-  `CONNECTOR_ZEROBUS_CLIENT_SECRET` override it.
+  `python -m sparkplug_connector.core.credential_manager store ...`).
 - **Encrypted values in the file**: `python scripts/encrypt_config.py` (same master password).
 
 ## Layout
@@ -332,7 +332,7 @@ only (e.g. `-p 127.0.0.1:8001:8001` when the proxy runs on the same VM).
 | `sparkplug_connector/protocols/sparkplug_client.py` | the MQTT source |
 | `sparkplug_connector/core/` | the bridge (`bridge.py`), queues, confirmed writer, write-ahead log, target tables, config loading, credentials, logging, TLS |
 | `sparkplug_connector/web/` | web server, login, roles, input validation, security headers |
-| `sparkplug_connector/config/config.yaml` | the example configuration |
+| `sparkplug_connector/config/config.yaml` | the example configuration (every setting: [docs/CONFIGURATION.md](docs/CONFIGURATION.md)) |
 | `sparkplug_connector/web/static/ui/` | the web page (HTML, Alpine.js, Pico CSS; no build) |
 | `tests/` | the test suite |
 | `scripts/` | `encrypt_config.py`, `generate_tls_cert.py` |
