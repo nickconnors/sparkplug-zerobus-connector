@@ -239,7 +239,10 @@ tested against Tahu's own classes. They hold as a plain subscriber and as primar
 - **Reordering:** one expected `seq` per edge node, for its messages and its devices' (0-255, then 0 again;
   NBIRTH resets it to 0; NDEATH isn't counted). A message with another `seq` is held. When no message has come
   in order for `sequence_reordering_timeout` (checked every second), the edge node's held messages are dropped
-  and a rebirth requested. An NBIRTH drops the held messages older than itself.
+  and a rebirth requested. An NBIRTH drops the held messages older than itself. The timeout's INFO line says
+  whether the request went out or why not (`blocked (block_auto_rebirth)`, `strict_passive`, the MQTT server's
+  refusal with the time of its ERROR, or less than 5 s since the last); one that sent nothing comes at most once a
+  minute per edge node (the others at DEBUG, counted in the next one). In `keep_all` it says the rows were written.
 - **Drops until the rebirth:** after that timeout the edge node counts as offline: its data is dropped (and
   asked for a rebirth again, at most every 5 s) until its NBIRTH. Also dropped: data from an edge node or device
   never born since the connector started (it asks for a rebirth), an NDEATH from an unknown or offline edge node
@@ -289,9 +292,11 @@ gap only it saw, nobody would ask, and it would drop an edge node's data until i
   connector sees counts as in order, and strict goes on from it: reordering, holding after a gap (below), the same
   rows as the other host's. Until its first NBIRTH the connector assumes what that NBIRTH would have told it: the edge
   node is online, every device that sends data is born, and the first NDEATH's `bdSeq` is its birth's (an NDEATH as
-  the first message: known and offline, its `seq` from the next message). A message with an earlier `seq` within
-  the reordering timeout of the first one is from before it (the first came out of order) and gets its row at once.
-  What any host drops isn't a first message: one without `seq`, an NDEATH without `bdSeq`.
+  the first message: known and offline, its `seq` from the next message). A message with an earlier `seq` (up to 64
+  before the first one) is from before it (the first came out of order) and gets its row at once, a DBIRTH or DDEATH
+  with its device's state as at the other host; this holds within the reordering timeout of the first message and
+  until the expected `seq` is 64 past it (after that, at a high rate, an earlier `seq` can't be told from one after a
+  gap). What any host drops isn't a first message: one without `seq`, an NDEATH without `bdSeq`.
 - **Strict** from an NBIRTH on: exactly as `strict` (a device must then be born again, as there).
 - **Holding**, where strict would drop and ask for a rebirth (the reorder timeout; NDATA or DDATA from an offline
   edge node; DDATA from a device not born): strict's decisions go on unchanged, but what they drop for the edge node
@@ -300,15 +305,19 @@ gap only it saw, nobody would ask, and it would drop an edge node's data until i
     the other host's own timeout plus the request): the held messages are dropped, as strict drops them (the same
     rows and the same `dropped` counts as `strict`), and the edge node goes on strict from that NBIRTH;
   - **no NBIRTH within `passive_hold_seconds`** (default 30, counted from when the holding began; only this connector
-    saw the gap, for example its own connection broke): the held messages get their rows, in the order they came,
-    stamped then (`inserted_at`), and the edge node goes on strict from the last one;
+    missed the message strict waits for, for example its own connection broke): the held messages go through strict
+    as at the host that got it, as if the missing messages had come: in `seq` order, the edge node online, a device
+    not born here known (its DBIRTH may have been among the missing), each gap among them bridged the same way, and
+    Tahu's `seq` check as it stands there (its off-by-one too). So strict's own checks still drop what that host drops
+    (a DDEATH for a device already offline, and what Tahu's off-by-one drops after it); the others get their rows,
+    stamped then (`inserted_at`), and the edge node goes on strict from the highest `seq`;
   - **an NDEATH with the NBIRTH's `bdSeq`**: the held messages are dropped (as strict; a dead edge can't answer the
     other host's request, so a missing NBIRTH says nothing), and the NDEATH itself is handled as strict handles it.
   At a reorder timeout, what came before the edge node's NDEATH is dropped as strict. A birth that repeats an alias
   holds nothing (strict keeps it and what follows; only the request is left out).
-- At most 5,000 held messages per edge node (beyond that they are written as at the limit); everything held,
-  holding or waiting for a missing `seq`, is written when the source stops (after a restart every edge node syncs on
-  its first message again).
+- At most 5,000 held messages per edge node (beyond that they go through strict as at the limit); everything held,
+  holding or waiting for a missing `seq`, goes the same way when the source stops (what strict would still hold is
+  written too; after a restart every edge node syncs on its first message again).
 
 **Use it only while another host application requests the rebirths**, with the **same `sequence_reordering_timeout`**
 as that host (5000 ms by default, as Eclipse Tahu's) so both decide at the same moments; the source logs a WARNING at
@@ -322,10 +331,13 @@ Where the rows still differ from the other host's (by design):
   with a stale `bdSeq` or data from a device the other host has never seen born (accepted here); after that NBIRTH,
   data from a device the other host knows from before the start but that hasn't sent a DBIRTH since (held here,
   written after the limit; an edge sends its DBIRTHs after every NBIRTH);
+- after a hold written at the limit, a DDEATH as the first message here of a device whose DBIRTH this connector missed
+  (strict drops it without asking for a rebirth, so it isn't held; the other host has the device and keeps it);
+  messages missed here are taken as data (a DBIRTH or DDEATH among them that changed a known device isn't known);
 - the other host's own restarts (it drops an edge node's data until the births it asks for; this connector keeps
   them), and an edge node that doesn't answer the other host's request within the limit (written here);
 - a different `sequence_reordering_timeout` on the two hosts, or a hold an NDEATH resolved the other way;
-- held rows' `inserted_at` (when written, as strict stamps released rows) and order (arrival).
+- held rows' `inserted_at` (when written, as strict stamps released rows).
 
 ## Health
 
@@ -343,8 +355,8 @@ reason: `gap_timeout`, `pruned_at_nbirth`, `replaced_seq`, `no_seq`, `unknown_no
 `shutdown`; in `keep_all` what strict would drop; in `strict_passive` what it held and dropped), `rebirth_requests` (decided), `rebirth_requests_sent`,
 `..._rate_limited`, `..._blocked`, `..._failed` (not connected), `rebirth_requests_on_request` (the operator's), `..._not_sent_refused`, `rebirth_refused` (true
 once the MQTT server refused them), `on_rebirth_refused` (the setting; `sequence_handling` is the mode now, so after a
-refusal the fallback), `block_auto_rebirth`, `duplicate_aliases`, `sequence_errors` (messages written
-as received because the sequencing failed); with `strict_passive` also `passive_hold_seconds`, `edge_nodes_synced`
+refusal the fallback), `block_auto_rebirth`, `duplicate_aliases`, `sequence_errors` (failures in the
+sequencing, on arrival or in the timer: each edge node on its own, the message written as received); with `strict_passive` also `passive_hold_seconds`, `edge_nodes_synced`
 (on a first message, no NBIRTH yet), `edge_nodes_strict`, `edge_nodes_holding`, `synced_on_first_message`,
 `rows_from_before_sync`, `holds_started`, `held_dropped_at_nbirth`,
 `held_dropped_at_ndeath`, `held_written_after_limit`, `held_written_at_cap`, `held_written_at_stop`

@@ -55,7 +55,8 @@ rebirth requests and relies on the other host's: an edge node not born since the
 first message (taken as in order, as the other host has it); from then on the rows are strict's, and after a gap the
 edge node's messages are held
 for up to `passive_hold_seconds` (30) waiting for the NBIRTH the other host asks for (dropped then, as that host
-drops them; written if none comes, as only the connector saw the gap). Go back to `strict` once the MQTT user may
+drops them; if none comes only the connector saw the gap, and they go through strict as at that host, as if the
+missing messages had come). Go back to `strict` once the MQTT user may
 publish on `spBv1.0/+/NCMD/+`, and before that other host is retired. A `strict` source whose rebirth requests turn
 out to be refused can fall back to it too (`on_rebirth_refused: strict_passive`; the default is `keep_all`). Details and the remaining differences:
 [the Sparkplug reference](sparkplug_connector/sparkplug/README.md#strict_passive-next-to-another-host-application-that-requests-the-rebirths).

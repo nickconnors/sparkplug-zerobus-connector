@@ -144,7 +144,7 @@ The Sparkplug reference, *Rows and rebirth requests*, has the rules.
 | `sequence_reordering_timeout` | `5000` | Milliseconds to wait for a missing `seq` before the gap counts. With `strict_passive`: the other host's value |
 | `block_auto_rebirth` | `false` | `true`: no automatic rebirth requests. With `keep_all` nothing is lost. With `strict` a WARNING at start: after a gap an edge node's data is dropped until it rebirths by itself or another host asks (next to such a host, prefer `strict_passive`). `strict_passive` sends none anyway |
 | `on_rebirth_refused` | `keep_all` | `strict` only: how the source goes on once the MQTT server refused its rebirth requests (the connection closed right after an NCMD twice in a row; it then sends no more until it restarts). `keep_all`: a row for every message. `strict_passive`: as configured so from then on (relying on another host's rebirths). `strict`: stays strict, dropping after a gap until a rebirth |
-| `passive_hold_seconds` | `30` | `strict_passive` only: how long an edge node's held messages wait for the other host's NBIRTH; then they are written |
+| `passive_hold_seconds` | `30` | `strict_passive` only: how long (seconds, positive and finite; decimals allowed) an edge node's held messages wait for the other host's NBIRTH; then they go through strict as at that host (as if the missing messages had come) and get their rows unless strict's checks drop them |
 
 The operator's **Request rebirth** (the Edge nodes page) works in every mode.
 
