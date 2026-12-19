@@ -41,8 +41,11 @@ strict, as configured. No I/O: ``now`` (monotonic seconds) is passed in, and the
 ``strict_passive``: strict for a connector next to another host application that asks for the rebirths (this one sends
 no automatic request; the decisions run and are counted as blocked). Per edge node:
 
-- **keeping**, from the start until the edge node's first NBIRTH (or NDEATH): every message gets its row at once (the
-  other host knows the edge node); only what every host drops is dropped (no ``seq``, an NDEATH without ``bdSeq``).
+- **synced** on its first message, for an edge node not born since the start: that message counts as in order (the
+  other host knows the edge node and handled the ones before), the edge node as online and every device that sends
+  data as born, its first NDEATH's ``bdSeq`` as its birth's; strict from that message on. One with an earlier ``seq``
+  within the reorder timeout is from before it (written at once). An NDEATH first: known and offline. What every host
+  drops (no ``seq``, an NDEATH without ``bdSeq``) syncs nothing.
 - **strict** from an NBIRTH on, exactly as ``strict``.
 - **holding** where strict would drop and ask for a rebirth (the reorder timeout; NDATA or DDATA from an offline edge
   node; DDATA from an unknown device): strict runs on unchanged, but what it drops for the edge node is held. An
@@ -83,7 +86,7 @@ REASONS = ("gap_timeout", "pruned_at_nbirth", "replaced_seq", "no_seq", "unknown
            "undecodable", "shutdown")
 # strict_passive: dropped whatever the edge node's state (never held)
 _ALWAYS_DROPPED = frozenset({"no_seq", "no_bdseq", "invalid_birth", "undecodable", "shutdown"})
-PASSIVE_COUNTERS = ("rows_kept_before_nbirth", "holds_started", "held_dropped_at_nbirth", "held_dropped_at_ndeath",
+PASSIVE_COUNTERS = ("synced_on_first_message", "rows_from_before_sync", "holds_started", "held_dropped_at_nbirth", "held_dropped_at_ndeath",
                     "held_written_after_limit", "held_written_at_cap", "held_written_at_stop")
 
 
@@ -111,9 +114,10 @@ class _Queue:
 
 class _Node:
     """SparkplugEdgeNode, with its devices' online flags (SparkplugDevice); since when and what changed them."""
-    __slots__ = ("online", "birth_bdseq", "last_seq", "devices", "since", "changed_by", "device_since")
+    __slots__ = ("online", "birth_bdseq", "last_seq", "devices", "since", "changed_by", "device_since", "synced")
 
     def __init__(self) -> None:
+        self.synced = False                                     # strict_passive: on its first message, no NBIRTH yet
         self.online = False
         self.birth_bdseq: int | None = None
         self.last_seq: int | None = None
@@ -175,8 +179,9 @@ class Sequencer:
         self._maps: dict[tuple[str, str], dict[str | None, _MetricMap]] = {}
         self._last_request: dict[tuple[str, str], float] = {}
         self.counters: Counter[str] = Counter()
-        # strict_passive: the edge nodes keeping (first receipt ms, devices seen), holding, and their NDEATH's receipt
-        self._keeping: dict[tuple[str, str], tuple[int, set[str]]] = {}
+        # strict_passive: the edge nodes synced on a first message (when, its seq), holding, and their NDEATH's receipt
+        self._sync: dict[tuple[str, str], tuple[float, int]] = {}
+        self._seq_unknown: set[tuple[str, str]] = set()        # known from an NDEATH only (no seq seen yet)
         self._holds: dict[tuple[str, str], _Hold] = {}
         self._died: dict[tuple[str, str], int] = {}
 
@@ -192,8 +197,13 @@ class Sequencer:
             t = outcome.topic
             key = (t.group_id, t.edge_node_id)
             if key not in self._nodes and t.message_type != "NBIRTH":
-                return self._keep(outcome, key)
-            rows = self._reorder(outcome, now)
+                rows = self._first(outcome, key, now)
+            elif key in self._seq_unknown and t.message_type not in ("NBIRTH", "NDEATH"):
+                rows = self._first_seq(outcome, key, now)       # known from an NDEATH only: its seq not yet
+            else:
+                if t.message_type == "NBIRTH":
+                    self._seq_unknown.discard(key)
+                rows = self._reorder(outcome, now)
             if key in self._holds and self._held(key) >= HOLD_MAX_MESSAGES:
                 logger.warning("[%s] %s/%s: %d messages held: written now (at most %d per edge node)", self._name,
                                *key, self._held(key), HOLD_MAX_MESSAGES)
@@ -237,7 +247,7 @@ class Sequencer:
     def close(self) -> list[RawRow]:
         """The source stops: what is held is dropped (a Tahu host application loses its queue the same way).
         strict_passive: written (returned), each edge node's in arrival order (unsure whether the other host dropped them;
-        after a restart the edge node is keeping anyway)."""
+        after a restart the edge node syncs on its first message anyway)."""
         if self.mode == STRICT_PASSIVE:
             rows: list[RawRow] = []
             for key, q in list(self._queues.items()):
@@ -265,9 +275,9 @@ class Sequencer:
             "duplicate_aliases": c["duplicate_aliases"],
         }
         if self.mode == STRICT_PASSIVE:
-            keeping = sum(1 for k in self._keeping if k not in self._nodes)
-            out.update(passive_hold_seconds=self.hold_s, edge_nodes_keeping=keeping,
-                       edge_nodes_strict=len(self._nodes) - len(self._holds), edge_nodes_holding=len(self._holds),
+            synced = sum(1 for k, n in self._nodes.items() if n.synced and k not in self._holds)
+            out.update(passive_hold_seconds=self.hold_s, edge_nodes_synced=synced,
+                       edge_nodes_strict=len(self._nodes) - synced - len(self._holds), edge_nodes_holding=len(self._holds),
                        **{k: c[k] for k in PASSIVE_COUNTERS})
         return out
 
@@ -276,22 +286,15 @@ class Sequencer:
         changed it (``NBIRTH``, ``NDEATH``, ``DBIRTH``, ``DDEATH``, ``reorder timeout``)."""
         passive = self.mode == STRICT_PASSIVE
         out = []
-        for key in sorted(set(self._nodes) | (set(self._keeping) if passive else set())):
-            group_id, edge_node_id = key
-            n = self._nodes.get(key)
-            if n is None:                           # strict_passive, keeping: its state unknown here
-                since, seen = self._keeping[key]
-                entry = {"group_id": group_id, "edge_node_id": edge_node_id, "online": None, "since": since,
-                         "changed_by": None, "bdseq": None,
-                         "devices": [{"device_id": d, "online": None, "since": None, "changed_by": None} for d in sorted(seen)]}
-            else:
-                devices = [{"device_id": d, "online": online, "since": n.device_since.get(d, (None, None))[0],
-                            "changed_by": n.device_since.get(d, (None, None))[1]} for d, online in sorted(n.devices.items())]
-                entry = {"group_id": group_id, "edge_node_id": edge_node_id, "online": n.online, "since": n.since,
-                         "changed_by": n.changed_by, "bdseq": n.birth_bdseq, "devices": devices}
+        for (group_id, edge_node_id), n in sorted(self._nodes.items()):
+            key = (group_id, edge_node_id)
+            devices = [{"device_id": d, "online": online, "since": n.device_since.get(d, (None, None))[0],
+                        "changed_by": n.device_since.get(d, (None, None))[1]} for d, online in sorted(n.devices.items())]
+            entry = {"group_id": group_id, "edge_node_id": edge_node_id, "online": n.online, "since": n.since,
+                     "changed_by": n.changed_by, "bdseq": n.birth_bdseq, "devices": devices}
             if passive:
                 hold = self._holds.get(key)
-                entry.update(sequence_state="keeping" if n is None else "holding" if hold else "strict",
+                entry.update(sequence_state="holding" if hold else "synced" if n.synced else "strict",
                              holding_since=hold.since_ms if hold else None, held=self._held(key) if hold else 0)
             out.append(entry)
         return out
@@ -316,11 +319,11 @@ class Sequencer:
                 rows.append(q.held[seq].row if typed is None else typed[2])
         return rows
 
-    def passive_from_now(self) -> list[RawRow]:
+    def passive_from_now(self, now: float) -> list[RawRow]:
         """Switch a strict sequencer to ``strict_passive`` (its rebirth requests were refused; another host is to ask):
-        no more requests; what it held for edge nodes never born gets its rows now (they are keeping from here), and a
-        gap in progress is held for the NBIRTH from its timeout on. An edge node an NDEATH took offline keeps that
-        NDEATH for the timeout rule."""
+        no more requests; what it held for edge nodes never born goes through strict_passive again, in arrival order
+        (synced on the first of them), and a gap in progress is held for the NBIRTH from its timeout on. An edge node
+        an NDEATH took offline keeps that NDEATH for the timeout rule."""
         if self.mode != STRICT:
             return []
         self.mode, self.block_auto_rebirth = STRICT_PASSIVE, True
@@ -331,7 +334,7 @@ class Sequencer:
                 held = sorted(q.held.values(), key=lambda o: o.row.inserted_at)
                 q.held.clear()
                 for o in held:
-                    rows += self._keep(o, key)
+                    rows += self.on_message(o, now)
             elif node is not None and not node.online and node.changed_by == "NDEATH" and node.since is not None:
                 self._died[key] = node.since
         return rows
@@ -355,6 +358,10 @@ class Sequencer:
         if seq is None:
             return self._drop(o, "no_seq")
         if seq != q.expected:
+            if self._sync and t.message_type != "NBIRTH" and key in self._sync:
+                at, first = self._sync[key]
+                if now - at <= self.timeout_s and 0 < (first - seq) % 256 < 128:
+                    return self._before_sync(o, key)
             replaced = q.held.get(seq)
             if replaced is not None:
                 self._drop(replaced, "replaced_seq")
@@ -368,7 +375,7 @@ class Sequencer:
         if t.message_type == "NBIRTH" and rows and self.mode == STRICT_PASSIVE:
             self._resolve(key, "nbirth")            # strict from here: the held ones dropped, as strict did
             self._died.pop(key, None)
-            self._keeping.pop(key, None)
+            self._sync.pop(key, None)
         nxt = _next(seq)
         while q.held:
             held = q.held.pop(nxt, None)
@@ -415,7 +422,7 @@ class Sequencer:
                 return self._drop(o, "invalid_birth")
             if decoded.get("timestamp") is None or bdseq is None:
                 return self._drop(o, "invalid_birth")
-            node.birth_bdseq, node.last_seq = bdseq, decoded.get("seq")
+            node.birth_bdseq, node.last_seq, node.synced = bdseq, decoded.get("seq"), False
             node.mark(True, decoded["timestamp"], "NBIRTH")
             self._births(key, None, decoded["metrics"], now)
             return [row]
@@ -438,6 +445,8 @@ class Sequencer:
                 return self._drop(o, "unknown_node" if node is None else "node_offline")
             return [row] if _seq_check(node, decoded.get("seq")) else self._drop(o, "seq_check")
         if kind == "DDATA":
+            if node is not None and node.synced and device not in node.devices:   # born at the other host
+                node.mark_device(device, True, row.inserted_at, "first message")
             if node is None or device not in node.devices or not node.online:
                 self._request_rebirth(key, now)
                 if self.mode == STRICT_PASSIVE and node is not None:
@@ -452,16 +461,21 @@ class Sequencer:
                 return self._drop(o, "no_bdseq")
             if node is None or bdseq is None:
                 return self._drop(o, "unknown_node" if node is None else "no_bdseq")
+            if node.synced and node.birth_bdseq is None:    # its NBIRTH unseen: the first NDEATH's bdSeq is taken
+                node.birth_bdseq = bdseq
             if not node.online:
                 return self._drop(o, "node_offline")
             if bdseq != node.birth_bdseq:
                 return self._drop(o, "bdseq_mismatch")
             node.mark(False, row.inserted_at, "NDEATH")     # received now: the host's time, not the payload's
+            node.synced = False
             for d, online in node.devices.items():
                 if online:                                  # one a DDEATH took offline keeps its time
                     node.mark_device(d, False, row.inserted_at, "NDEATH")
             return [row]
         # DDEATH
+        if node is not None and node.synced and device not in node.devices:       # born at the other host
+            node.mark_device(device, True, row.inserted_at, "first message")
         online = None if node is None else node.devices.get(device)
         if online is None or not node.online or not online:
             return self._drop(o, "unknown_node" if node is None else "unknown_device" if online is None
@@ -525,18 +539,15 @@ class Sequencer:
 
     # ------------------------------------------------------------------ 4. strict_passive
 
-    def _keep(self, o: Outcome, key: tuple[str, str]) -> list[RawRow]:
-        """An edge node not born since the start: its row at once (the other host knows it), but what every host drops.
-        Its NDEATH makes it known and offline (as the other host has it after accepting it)."""
-        t = o.topic
-        seen = self._keeping.setdefault(key, (o.row.inserted_at, set()))[1]
-        if t.device_id is not None:
-            seen.add(t.device_id)
+    def _first(self, o: Outcome, key: tuple[str, str], now: float) -> list[RawRow]:
+        """An edge node not born since the start: synced on its first message, which counts as in order (the other host
+        knows the edge node and handled the ones before); strict from it. An NDEATH first makes it known and offline.
+        Without a ``seq`` (an NDEATH: a ``bdSeq``) it is dropped, as every host drops it, and nothing syncs."""
         typed = self._typed(o)
         if typed is None:
             return self._drop(o, "undecodable")
         _, decoded, row = typed
-        if t.message_type == "NDEATH":
+        if o.topic.message_type == "NDEATH":
             try:
                 bdseq = _bdseq(decoded)
             except ValueError:
@@ -546,14 +557,51 @@ class Sequencer:
             node = self._nodes[key] = _Node()
             node.birth_bdseq = bdseq
             node.mark(False, row.inserted_at, "NDEATH")
-            for d in sorted(seen):
-                node.mark_device(d, False, row.inserted_at, "NDEATH")
             self._died[key] = row.inserted_at
-            self._keeping.pop(key, None)
-        elif decoded.get("seq") is None:
+            self._seq_unknown.add(key)
+            return [row]
+        seq = o.full.get("seq")
+        if seq is None:
             return self._drop(o, "no_seq")
-        self.counters["rows_kept_before_nbirth"] += 1
-        return [row]
+        node = self._nodes[key] = _Node()
+        node.synced = True
+        node.mark(True, row.inserted_at, "first message")
+        node.last_seq = (seq - 1) % 256                     # the seq check passes for this one
+        q = self._queues.get(key)
+        if q is None:
+            q = self._queues[key] = _Queue(now)
+        q.expected, q.last_update = seq, now
+        self._sync[key] = (now, seq)
+        self.counters["synced_on_first_message"] += 1
+        logger.info("[%s] %s/%s: not born since the start: synced on its first message (seq %d)", self._name, *key, seq)
+        return self._reorder(o, now)
+
+    def _first_seq(self, o: Outcome, key: tuple[str, str], now: float) -> list[RawRow]:
+        """An edge node known from an NDEATH only (its first message): the next message with a ``seq`` gives it, as the
+        other host has it, then strict (the edge node is offline: its data is held for the NBIRTH)."""
+        seq = o.full.get("seq")
+        if seq is None:
+            return self._drop(o, "no_seq")
+        self._seq_unknown.discard(key)
+        q = self._queues.get(key)
+        if q is None:
+            q = self._queues[key] = _Queue(now)
+        q.expected, q.last_update = seq, now
+        self._nodes[key].last_seq = (seq - 1) % 256
+        self.counters["synced_on_first_message"] += 1
+        return self._reorder(o, now)
+
+    def _before_sync(self, o: Outcome, key: tuple[str, str]) -> list[RawRow]:
+        """Soon after the sync, a message with an earlier ``seq``: the first one seen came out of order, and this one
+        is from before it (the other host handled it in order): its row now, nothing else changes."""
+        typed = self._typed(o)
+        if typed is None:
+            return self._drop(o, "undecodable")
+        node, device = self._nodes.get(key), o.topic.device_id
+        if node is not None and node.synced and device is not None and device not in node.devices:
+            node.mark_device(device, True, o.row.inserted_at, "first message")
+        self.counters["rows_from_before_sync"] += 1
+        return [typed[2]]
 
     def _start_hold(self, key: tuple[str, str], now: float) -> None:
         if key not in self._holds:
@@ -629,7 +677,8 @@ class Sequencer:
                 self._maps.pop(key, None)
                 node.birth_bdseq = bdseq
                 node.mark(True, decoded["timestamp"], "NBIRTH")
-                self._keeping.pop(key, None)
+                node.synced = False
+                self._sync.pop(key, None)
                 self._births(key, None, decoded["metrics"], 0.0 if now is None else now)
             elif node is not None and kind == "DBIRTH":
                 node.mark_device(device, True, _timestamp(decoded, row.inserted_at), "DBIRTH")

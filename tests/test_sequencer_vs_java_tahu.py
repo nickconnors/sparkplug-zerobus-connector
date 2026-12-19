@@ -246,3 +246,58 @@ def test_a_gap_both_hosts_see_times_out_like_tahu_in_strict_passive(tahu):
         both.send(kind, "E1", "D1", msg(seq, 0 if kind == "NBIRTH" else None))
     both.compare()
     assert len(both.rows) == 6 and both.seq.stats()["held_dropped_at_nbirth"] == 3
+
+
+# ----------------------------------------------------------------------------- strict_passive joining mid-session
+
+@st.composite
+def joined(draw):
+    """A session Tahu sees from its NBIRTH (births of D1, D2, then data in order) and strict_passive joins at its first
+    message after that prefix: from then on births, deaths (the NBIRTH's bdSeq) and data with seq next, skipped,
+    repeated or missing (the first with a seq in order: a gap at the very first one seen can't be told). Typed, named
+    metrics (the births before the join aren't seen)."""
+    prefix = [("NBIRTH", None, 0, 0), ("DBIRTH", "D1", 1, None), ("DBIRTH", "D2", 2, None)]
+    counter = 3
+    for _ in range(draw(st.integers(0, 4))):
+        kind = draw(st.sampled_from(["NDATA", "DDATA"]))
+        prefix.append((kind, draw(st.sampled_from(["D1", "D2"])) if kind == "DDATA" else None, counter, None))
+        counter += 1
+    suffix, seen_seq = [], False
+    for i in range(draw(st.integers(1, 25))):
+        kind = draw(st.sampled_from(["NDATA", "DDATA", "DDATA", "DDATA", "DDEATH", "DBIRTH", "NDEATH", "NBIRTH"]))
+        # a device not born before the join only with its DBIRTH (D3); data from D1/D2 (born before it)
+        device = draw(st.sampled_from(["D1", "D2", "D3"] if kind == "DBIRTH" else ["D1", "D2"])) if kind[0] == "D" else None
+        how = draw(st.sampled_from(["next"] * 6 + ["skip", "repeat", "none"])) if seen_seq else "next"
+        if kind == "NBIRTH":                                    # with its devices' DBIRTHs, as an edge sends them
+            suffix += [("NBIRTH", None, 0, 0), ("DBIRTH", "D1", 1, None), ("DBIRTH", "D2", 2, None)]
+            counter, seen_seq = 3, True
+            continue
+        elif kind == "NDEATH":
+            seq = None
+        else:
+            seq = {"next": counter, "skip": counter + 1, "repeat": counter - 1, "none": None}[how]
+            seq = None if seq is None else seq % 256
+            if how in ("next", "skip"):
+                counter = (seq + 1) % 256
+            seen_seq = True
+        suffix.append((kind, device, seq, 0 if kind == "NDEATH" else None))
+    return prefix, suffix
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+@given(joined())
+def test_strict_passive_joining_mid_session_writes_tahu_s_rows_from_its_first_message(tahu, session):
+    prefix, suffix = session
+    both = Both(tahu, **PASSIVE)
+    ts = TS
+    for kind, device, seq, bdseq in prefix:                     # Tahu only (the connector isn't there yet)
+        ts += 1
+        topic = f"spBv1.0/{both.group}/{kind}/E1" + (f"/{device}" if device else "")
+        both.host.send(topic, msg(seq, bdseq, ts, [m("Count", 3, int_value=ts % 100)]))
+    for kind, device, seq, bdseq in suffix:
+        ts += 1
+        both.send(kind, "E1", device, msg(seq, bdseq, ts, [m("Count", 3, int_value=ts % 100)]))
+    both.host.drain()
+    both.host.close()
+    assert both.rows == both.host.rows[len(prefix):]
+    assert not both.requests and both.seq.stats()["rebirth_requests"] == len(both.host.requests)

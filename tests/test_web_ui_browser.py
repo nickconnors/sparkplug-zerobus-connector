@@ -195,14 +195,14 @@ async def test_edge_nodes_of_a_strict_passive_source_show_their_rows(tab):
         {"group_id": "Plant1", "edge_node_id": "Line A", "online": False, "since": 1790696925611,
          "changed_by": "reorder timeout", "bdseq": 3, "devices": [], "sequence_state": "holding",
          "holding_since": 1790696925611, "held": 12},
-        {"group_id": "Plant1", "edge_node_id": "Line B", "online": None, "since": 1790696925000, "changed_by": None,
-         "bdseq": None, "devices": [{"device_id": "Press", "online": None, "since": None, "changed_by": None}],
-         "sequence_state": "keeping", "holding_since": None, "held": 0}]
+        {"group_id": "Plant1", "edge_node_id": "Line B", "online": True, "since": 1790696925000,
+         "changed_by": "first message", "bdseq": None,
+         "devices": [{"device_id": "Press", "online": True, "since": 1790696925000, "changed_by": "first message"}],
+         "sequence_state": "synced", "holding_since": None, "held": 0}]
     await t.goto("/edge-nodes.html")
     await t.wait_for_selector("td >> text=Line B")
     assert await t.locator("th:visible", has_text="Rows").count() == 1         # the other source has no edge nodes
-    assert await t.locator("td >> text=kept (no NBIRTH yet)").count() == 1
-    assert await t.locator("td >> text=Unknown").count() == 1
+    assert await t.locator("td >> text=synced on its first message (no NBIRTH yet)").count() == 1
     assert "12 held since" in await t.locator("td.warn-text").inner_text()
     assert t.errors == []
 

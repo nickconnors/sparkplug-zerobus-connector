@@ -378,7 +378,7 @@ class SparkplugClient(ProtocolClient):
                    f"No more rebirth requests from this source until it restarts")
         if self.sequence_handling == STRICT and self.on_rebirth_refused == STRICT_PASSIVE:
             self.sequence_handling = STRICT_PASSIVE
-            self._emit(self.sequencer.passive_from_now())
+            self._emit(self.sequencer.passive_from_now(time.monotonic()))
             logger.error("%s; on_rebirth_refused: the source is now strict_passive (it relies on another host "
                          "application asking for rebirths; held messages are written after %g s without an NBIRTH): "
                          "give the user publish rights on spBv1.0/+/NCMD/+", refused, self.sequencer.hold_s)

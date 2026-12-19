@@ -51,8 +51,9 @@ ONLINE: MQTT Transmission publishes only then (and buffers for its primary host 
 When the connector runs as a plain subscriber next to another Sparkplug host application (for example the edges'
 current primary host) whose rows it should match, and its MQTT user may not publish NCMDs yet, set
 `sequence_handling: strict_passive` (and the **same `sequence_reordering_timeout`** as that host). It sends no
-rebirth requests and relies on the other host's: each edge node gets a row for every message until its first NBIRTH
-since the connector started; from then on the rows are strict's, and after a gap the edge node's messages are held
+rebirth requests and relies on the other host's: an edge node not born since the connector started is synced on its
+first message (taken as in order, as the other host has it); from then on the rows are strict's, and after a gap the
+edge node's messages are held
 for up to `passive_hold_seconds` (30) waiting for the NBIRTH the other host asks for (dropped then, as that host
 drops them; written if none comes, as only the connector saw the gap). Go back to `strict` once the MQTT user may
 publish on `spBv1.0/+/NCMD/+`, and before that other host is retired. A `strict` source whose rebirth requests turn

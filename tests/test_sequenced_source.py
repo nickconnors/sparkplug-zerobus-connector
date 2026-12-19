@@ -364,18 +364,18 @@ async def test_the_health_shows_the_sequencing(broker):
 PASSIVE = {"sequence_handling": "strict_passive", "passive_hold_seconds": 0.6}
 
 
-async def test_strict_passive_keeps_a_node_publishing_at_its_start_and_sends_no_ncmd(broker):
+async def test_strict_passive_syncs_on_a_node_publishing_at_its_start_and_sends_no_ncmd(broker):
     endpoint, port = broker
     rows: list = []
     client = source(endpoint, rows, **PASSIVE)
     task = await running(client)
     try:
         async with Edge(port) as edge:
-            await edge.publish([(DEVICE.format("DDATA"), msg(40)), (DEVICE.format("DDATA"), msg(42))])
+            await edge.publish([(DEVICE.format("DDATA"), msg(40)), (DEVICE.format("DDATA"), msg(41))])
             await wait_for(lambda: len(rows) == 2, 5)
             await asyncio.sleep(1.0)
-            assert not edge.ncmds and client.stats()["rows_kept_before_nbirth"] == 2
-            assert client.edge_nodes()[0]["sequence_state"] == "keeping"
+            assert not edge.ncmds and client.stats()["synced_on_first_message"] == 1
+            assert client.edge_nodes()[0]["sequence_state"] == "synced"
     finally:
         await stopped(client, task)
 
@@ -474,16 +474,16 @@ async def test_the_health_and_the_edge_nodes_show_strict_passive(broker):
             await edge.publish(session(2, 4))
             await wait_for(lambda: bridge.sparkplug_health()["chariot"]["edge_nodes_holding"] == 1, 5)
             await edge.publish([(DEVICE.replace(EDGE, "Line B").format("DDATA"), msg(9))])
-            await wait_for(lambda: bridge.sparkplug_health()["chariot"]["rows_kept_before_nbirth"] == 1, 5)
+            await wait_for(lambda: bridge.sparkplug_health()["chariot"]["edge_nodes_synced"] == 1, 5)
         h = bridge.sparkplug_health()["chariot"]
         assert (h["sequence_handling"], h["passive_hold_seconds"], h["messages_held"]) == ("strict_passive", 30.0, 1)
-        assert (h["edge_nodes_keeping"], h["edge_nodes_strict"], h["edge_nodes_holding"]) == (1, 0, 1)
+        assert (h["edge_nodes_synced"], h["edge_nodes_strict"], h["edge_nodes_holding"]) == (1, 0, 1)
         assert (h["holds_started"], h["held_dropped_at_nbirth"], h["held_written_after_limit"]) == (1, 0, 0)
         assert (h["rebirth_requests_sent"], h["rebirth_requests_blocked"]) == (0, 1)
         nodes = {n["edge_node_id"]: n for n in bridge.sparkplug_edge_nodes()["chariot"]}
         assert (nodes["Line A"]["sequence_state"], nodes["Line A"]["held"]) == ("holding", 1)
         assert nodes["Line A"]["holding_since_iso"].endswith("Z")
-        assert (nodes["Line B"]["sequence_state"], nodes["Line B"]["online"], nodes["Line B"]["since_iso"][-1]) == ("keeping", None, "Z")
+        assert (nodes["Line B"]["sequence_state"], nodes["Line B"]["online"], nodes["Line B"]["since_iso"][-1]) == ("synced", True, "Z")
     finally:
         await bridge.stop()
 

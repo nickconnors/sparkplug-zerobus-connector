@@ -1,6 +1,6 @@
 // Edge nodes page: /api/sparkplug/edge-nodes per running source (refreshed every 5 s), a filter, and rebirth
-// requests (POST /api/sources/<source>/rebirth). A strict_passive source also shows each edge node's rows: keeping (no
-// NBIRTH since the start: online state unknown), strict, or holding since when.
+// requests (POST /api/sources/<source>/rebirth). A strict_passive source also shows each edge node's rows: synced on its
+// first message (no NBIRTH since the start), strict, or holding since when.
 document.addEventListener('alpine:init', () => {
   'use strict';
   const Alpine = window.Alpine;
@@ -36,7 +36,7 @@ document.addEventListener('alpine:init', () => {
     },
 
     rowsText(n) {
-      if (n.sequence_state === 'keeping') return 'kept (no NBIRTH yet)';
+      if (n.sequence_state === 'synced') return 'synced on its first message (no NBIRTH yet)';
       if (n.sequence_state === 'holding') return n.held + ' held since ' + window.fmt.dateTime(n.holding_since);
       return n.sequence_state || '–';
     },

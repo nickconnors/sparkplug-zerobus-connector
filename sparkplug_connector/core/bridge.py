@@ -34,7 +34,7 @@ from sparkplug_connector.sparkplug.host import HostState, HostSupervisor
 from sparkplug_connector.sparkplug.sequencer import PASSIVE_COUNTERS
 
 logger = logging.getLogger(__name__)
-PASSIVE_HEALTH = ('passive_hold_seconds', 'edge_nodes_keeping', 'edge_nodes_strict', 'edge_nodes_holding',
+PASSIVE_HEALTH = ('passive_hold_seconds', 'edge_nodes_synced', 'edge_nodes_strict', 'edge_nodes_holding',
                   *PASSIVE_COUNTERS)
 
 HEALTHY_SESSION_S = 60.0   # a source connection that lasted this long starts its reconnect backoff again
@@ -843,7 +843,7 @@ class Bridge:
                 'block_auto_rebirth': s['block_auto_rebirth'],
                 'duplicate_aliases': s['duplicate_aliases'], 'sequence_errors': s['sequence_errors'],
             }
-            # strict_passive: the hold limit, the edge nodes keeping / strict / holding, what was held and what became of it
+            # strict_passive: the hold limit, the edge nodes synced / strict / holding, what was held and what became of it
             h.update({k: s[k] for k in PASSIVE_HEALTH if k in s})
             mqtt_error = self.mqtt_errors.get(name) or {}
             h.update({'mqtt_last_error': mqtt_error.get('message'), 'mqtt_failing_since': iso(mqtt_error.get('since')),

@@ -1,9 +1,9 @@
 """``strict_passive``: strict without the connector's own rebirth requests (another host application asks for them).
 
-Per edge node: **keeping** until its first NBIRTH since the start (every message gets its row: the other host knows the
-node), then **strict**; where strict would drop and ask for a rebirth, **holding**: what strict drops is held until an
-NBIRTH (dropped then, as strict: the other host saw the gap too and asked) or the limit (written: only this connector
-saw it). Fake clock, as ``test_sequencer.py``; ``test_sequencer_vs_java_tahu.py`` checks the strict part against Tahu.
+Per edge node: **synced** on its first message when it isn't born since the start (that message counts as in order;
+the other host knows the edge node), **strict** from its NBIRTH; where strict would drop and ask for a rebirth,
+**holding**: what strict drops is held until an NBIRTH (dropped then, as strict: the other host saw the gap too and
+asked) or the limit (written: only this connector saw it). Fake clock, as ``test_sequencer.py``; ``test_sequencer_vs_java_tahu.py`` checks the strict part against Tahu.
 """
 from __future__ import annotations
 
@@ -34,60 +34,106 @@ def gap(r: Run, at=0.0):
     r.send("DDATA", 5, at=at + 0.8, label="d5")
 
 
-# ----------------------------------------------------------------------------- A: keeping until the first NBIRTH
+# ----------------------------------------------------------------------------- synced on the first message
 
-def test_a_mid_session_start_keeps_every_message_until_the_first_nbirth_then_strict():
+def test_a_mid_session_start_syncs_on_the_first_message_then_strict():
+    """An edge node not born since the start: its first message counts as in order, then strict from it."""
     r = passive()
     assert r.send("DDATA", 25, at=0.0, label="d25") == ["d25"]
     assert r.send("NDATA", 26, at=0.5, label="n26") == ["n26"]
-    assert r.send("DDATA", 30, at=1.0, label="d30") == ["d30"]                   # a gap: still kept
-    assert r.send("DBIRTH", 31, device="M200", at=1.5, label="dbirth") == ["dbirth"]   # a node unknown here: kept
-    assert r.send("DDEATH", 32, device="M200", at=1.6) == ["DDEATH:seq32"]
-    r.tick(20.0)
-    assert not r.requests and state(r)["sequence_state"] == "keeping"
+    assert r.send("DDATA", 28, at=0.6, label="d28") == []                        # 27 missing: held, as strict
+    assert r.send("DDATA", 27, at=0.7, label="d27") == ["d27", "d28"]            # put back in order
+    n = state(r)
+    assert (n["sequence_state"], n["online"], n["since"], n["changed_by"], n["bdseq"]) == ("synced", True, 0, "first message", None)
+    assert [(d["device_id"], d["online"]) for d in n["devices"]] == [(DEV, True)]
     s = r.s.stats()
-    assert (s["rows_kept_before_nbirth"], s["rebirth_requests"], s["messages_dropped"], s["messages_held"]) == (5, 0, 0, 0)
-    # from its NBIRTH on: strict
-    assert r.send("NBIRTH", 0, bdseq=1, at=21.0, label="NBIRTH") == ["NBIRTH"]
-    assert state(r)["sequence_state"] == "strict"
-    assert r.send("DBIRTH", 1, at=21.1, label="DBIRTH") == ["DBIRTH"]
-    assert r.send("DDATA", 3, at=21.2, label="d3") == []                         # seq 2 missing: held, as strict
-    assert r.send("DDATA", 2, at=21.3, label="d2") == ["d2", "d3"]
-    assert r.s.stats()["rows_kept_before_nbirth"] == 5
+    assert (s["synced_on_first_message"], s["edge_nodes_synced"], s["messages_dropped"], s["rebirth_requests"]) == (1, 1, 0, 0)
+    assert r.send("NBIRTH", 0, bdseq=1, at=1.0, label="NBIRTH") == ["NBIRTH"]   # its NBIRTH: plain strict from here
+    assert (state(r)["sequence_state"], state(r)["bdseq"], r.s.stats()["edge_nodes_synced"]) == ("strict", 1, 0)
 
 
-def test_keeping_drops_only_what_every_host_drops():
+def test_a_gap_both_hosts_see_right_after_the_start_is_dropped_at_the_nbirth():
+    """What keeping every message until the NBIRTH got wrong: the other host drops these, and so does the connector."""
+    r = passive()
+    r.send("DDATA", 25, at=0.0, label="d25")
+    r.send("DDATA", 27, at=0.2, label="d27")                                      # 26 lost on the way to both
+    r.tick(5.5)
+    assert state(r)["sequence_state"] == "holding" and not r.requests
+    r.send("NBIRTH", 0, bdseq=1, at=6.0, label="NBIRTH")                          # the other host asked
+    assert r.labels() == ["d25", "NBIRTH"] and r.s.stats()["held_dropped_at_nbirth"] == 1
+
+
+def test_a_gap_only_this_connector_saw_right_after_the_start_is_written_after_the_limit():
+    r = passive()
+    r.send("DDATA", 25, at=0.0, label="d25")
+    r.send("DDATA", 27, at=0.2, label="d27")
+    r.tick(5.5)
+    r.tick(35.5)
+    assert r.labels() == ["d25", "d27"] and r.s.stats()["held_written_after_limit"] == 1
+
+
+def test_a_message_from_before_the_first_one_is_written_at_once():
+    """The first message itself came out of order: one with an earlier seq soon after is from before the start
+    (the other host handled it in order), not an old one to hold for a round."""
+    r = passive()
+    r.send("DDATA", 25, at=0.0, label="d25")
+    assert r.send("DDATA", 24, at=0.1, label="d24") == ["d24"]
+    assert r.send("DDATA", 25, at=0.15, label="d25 again") == []                 # the same seq: a repeat, as strict
+    assert r.send("DDATA", 26, at=0.2, label="d26") == ["d26"]
+    assert r.s.stats()["rows_from_before_sync"] == 1
+    assert r.send("DDATA", 20, at=6.0, label="d20") == []                        # after the reordering timeout: strict
+
+
+def test_any_device_that_sends_data_counts_as_born_until_the_nbirth():
+    r = passive()
+    r.send("NDATA", 10, at=0.0, label="n10")
+    assert r.send("DDATA", 11, device="M200", at=0.1, label="m200") == ["m200"]
+    assert r.send("DDEATH", 12, device="M300", at=0.2) == ["DDEATH:seq12"]        # online at the other host
+    devices = {d["device_id"]: (d["online"], d["changed_by"]) for d in state(r)["devices"]}
+    assert devices == {"M200": (True, "first message"), "M300": (False, "DDEATH")}
+    r.send("NBIRTH", 0, bdseq=1, at=1.0)
+    assert r.send("DDATA", 1, device="M400", at=1.1) == []                       # after the NBIRTH: born first (held)
+
+
+def test_what_every_host_drops_doesnt_sync():
     r = passive()
     assert r.send("DDATA", None, at=0.0) == []                                    # no seq
     assert r.send("NDEATH", at=0.1) == []                                         # no bdSeq
     s = r.s.stats()
-    assert (s["dropped_no_seq"], s["dropped_no_bdseq"], s["rows_kept_before_nbirth"]) == (1, 1, 0)
+    assert (s["dropped_no_seq"], s["dropped_no_bdseq"], s["synced_on_first_message"]) == (1, 1, 0)
+    assert r.send("DDATA", 5, at=0.2, label="d5") == ["d5"]                      # the first with a seq
 
 
-def test_an_ndeath_while_keeping_is_written_and_the_edge_node_is_known_offline():
+def test_its_first_ndeath_is_accepted_and_takes_it_offline():
+    """Its bdSeq is unknown without the NBIRTH: the first NDEATH's is taken (the other host accepts a real one)."""
     r = passive()
     r.send("DDATA", 10, at=0.0, label="d10")
     assert r.send("NDEATH", bdseq=3, at=1.0, label="death") == ["death"]
     n = state(r)
     assert (n["sequence_state"], n["online"], n["since"], n["changed_by"], n["bdseq"]) == ("strict", False, 1000, "NDEATH", 3)
     assert r.send("NDEATH", bdseq=3, at=1.5, label="again") == []                # offline already: as strict
-    assert r.s.stats()["dropped_node_offline"] == 1
-    # data before its NBIRTH (seq unknown after keeping: held for the reordering, then for the NBIRTH)
-    assert r.send("DDATA", 11, at=2.0, label="late") == []
-    r.tick(7.5)
+    assert r.send("DDATA", 11, at=2.0, label="late") == []                       # data before its NBIRTH: held
     assert state(r)["sequence_state"] == "holding" and not r.requests
-    assert r.send("NBIRTH", 0, bdseq=4, at=8.0, label="NBIRTH") == ["NBIRTH"]
-    s = r.s.stats()
-    assert (s["held_dropped_at_nbirth"], s["dropped_gap_timeout"]) == (1, 1)
-    assert r.labels() == ["d10", "death", "NBIRTH"]
+    assert r.send("NBIRTH", 0, bdseq=4, at=3.0, label="NBIRTH") == ["NBIRTH"]
+    assert r.labels() == ["d10", "death", "NBIRTH"] and r.s.stats()["held_dropped_at_nbirth"] == 1
 
 
-def test_edge_nodes_are_keeping_each_until_its_own_nbirth():
+def test_an_ndeath_as_the_very_first_message_is_written_and_the_edge_node_known_offline():
+    r = passive()
+    assert r.send("NDEATH", bdseq=3, at=0.0, label="death") == ["death"]
+    assert (state(r)["online"], state(r)["bdseq"], state(r)["sequence_state"]) == (False, 3, "strict")
+    assert r.send("NDEATH", bdseq=3, at=0.2, label="again") == []                # offline already
+    # its seq from the next message (as the other host has it): data from an offline edge node, held at once
+    assert r.send("NDATA", 40, at=0.5, label="n40") == []
+    assert state(r)["sequence_state"] == "holding" and r.s.stats()["rebirth_requests"] == 1
+
+
+def test_edge_nodes_sync_each_on_its_own_first_message():
     r = passive()
     r.send("DDATA", 7, edge="Line B", at=0.0, label="b7")
     born(r, at=0.1)
-    assert r.send("DDATA", 9, edge="Line B", at=0.2, label="b9") == ["b9"]
-    assert {n["edge_node_id"]: n["sequence_state"] for n in r.s.edge_nodes()} == {"Line A": "strict", "Line B": "keeping"}
+    assert r.send("DDATA", 8, edge="Line B", at=0.2, label="b8") == ["b8"]
+    assert {n["edge_node_id"]: n["sequence_state"] for n in r.s.edge_nodes()} == {"Line A": "strict", "Line B": "synced"}
 
 
 # ----------------------------------------------------------------------------- B and C: a gap both hosts see
@@ -342,11 +388,11 @@ def test_the_limit_must_be_positive(seconds):
 
 def test_the_health_counts_the_states():
     r = passive()
-    r.send("DDATA", 7, edge="Line B", at=0.0)                                     # keeping
+    r.send("DDATA", 7, edge="Line B", at=0.0)                                     # synced
     gap(r)
     r.tick(5.5)                                                                   # Line A holding
     s = r.s.stats()
-    assert (s["edge_nodes_keeping"], s["edge_nodes_strict"], s["edge_nodes_holding"]) == (1, 0, 1)
+    assert (s["edge_nodes_synced"], s["edge_nodes_strict"], s["edge_nodes_holding"]) == (1, 0, 1)
     assert s["sequence_handling"] == "strict_passive" and s["passive_hold_seconds"] == 30.0
 
 
@@ -354,10 +400,10 @@ def test_edge_nodes_show_the_sequence_state():
     r = passive()
     r.send("DDATA", 7, edge="Line B", at=2.0)
     nodes = {n["edge_node_id"]: n for n in r.s.edge_nodes()}
-    assert nodes["Line B"] == {"group_id": GROUP, "edge_node_id": "Line B", "online": None, "since": 2000,
-                               "changed_by": None, "bdseq": None,
-                               "devices": [{"device_id": DEV, "online": None, "since": None, "changed_by": None}],
-                               "sequence_state": "keeping", "holding_since": None, "held": 0}
+    assert nodes["Line B"] == {"group_id": GROUP, "edge_node_id": "Line B", "online": True, "since": 2000,
+                               "changed_by": "first message", "bdseq": None,
+                               "devices": [{"device_id": DEV, "online": True, "since": 2000, "changed_by": "first message"}],
+                               "sequence_state": "synced", "holding_since": None, "held": 0}
     born(r, at=3.0)
     n = state(r)
     assert (n["sequence_state"], n["holding_since"], n["held"], n["online"]) == ("strict", None, 0, True)
@@ -373,20 +419,20 @@ def test_strict_and_keep_all_dont_show_or_count_it():
 # ----------------------------------------------------------------------------- a strict source switched to it
 
 def test_a_strict_source_switched_to_strict_passive_keeps_and_holds_from_then_on():
-    """on_rebirth_refused: strict_passive. What strict held for edge nodes never born is written (keeping); a gap
-    in progress is held for the NBIRTH from the timeout on, not dropped."""
+    """on_rebirth_refused: strict_passive. What strict held for edge nodes never born goes through strict_passive
+    again (synced on the first of them); a gap in progress is held for the NBIRTH from the timeout on, not dropped."""
     r = Run(clock=lambda: T0)                                                     # strict
     r.send("DDATA", 7, edge="Line B", at=0.0, label="b7")                         # never born: held (strict)
     gap(r)                                                                        # Line A: d4, d5 held
-    written = r.s.passive_from_now()
+    written = r.s.passive_from_now(r.now)
     assert [_label(x) for x in written] == ["b7"]
     assert r.s.mode == STRICT_PASSIVE and r.s.block_auto_rebirth
-    assert r.send("DDATA", 9, edge="Line B", at=0.5, label="b9") == ["b9"]         # keeping
+    assert r.send("DDATA", 8, edge="Line B", at=0.5, label="b8") == ["b8"]         # synced on b7
     r.tick(5.5)
     assert state(r)["sequence_state"] == "holding" and r.s.stats()["messages_dropped"] == 0
     r.tick(35.5)
-    assert r.labels()[-2:] == ["d4", "d5"] and r.s.stats()["rows_kept_before_nbirth"] == 2
-    assert r.s.passive_from_now() == []
+    assert r.labels()[-2:] == ["d4", "d5"] and r.s.stats()["synced_on_first_message"] == 1
+    assert r.s.passive_from_now(r.now) == []
 
 
 def test_after_the_switch_an_edge_node_strict_set_offline_holds_instead_of_dropping():
@@ -394,7 +440,7 @@ def test_after_the_switch_an_edge_node_strict_set_offline_holds_instead_of_dropp
     gap(r)
     r.tick(5.5)                                                                   # strict: dropped, a request, offline
     assert len(r.requests) == 1 and r.s.stats()["dropped_gap_timeout"] == 2
-    r.s.passive_from_now()
+    r.s.passive_from_now(r.now)
     assert r.send("DDATA", 6, at=6.0, label="d6") == []
     r.tick(11.5)                                                                  # held for the NBIRTH, no request
     r.tick(41.5)
@@ -407,6 +453,6 @@ def test_the_switch_remembers_an_ndeath_for_the_timeout_rule():
     born(r, bdseq=4)
     r.send("NDATA", 3, at=1.0, label="n3")                                        # held: seq 2 missing
     r.send("NDEATH", bdseq=4, at=2.0, label="death")
-    r.s.passive_from_now()
+    r.s.passive_from_now(r.now)
     r.tick(7.0)
     assert r.s.stats()["holds_started"] == 0 and r.s.stats()["dropped_gap_timeout"] == 1
