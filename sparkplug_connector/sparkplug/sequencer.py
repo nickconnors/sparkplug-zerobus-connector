@@ -44,7 +44,8 @@ no automatic request; the decisions run and are counted as blocked). Per edge no
 - **synced** on its first message, for an edge node not born since the start: that message counts as in order (the
   other host knows the edge node and handled the ones before), the edge node as online and every device that sends
   data as born, its first NDEATH's ``bdSeq`` as its birth's; strict from that message on. One with an earlier ``seq``
-  within the reorder timeout is from before it (written at once). An NDEATH first: known and offline. What every host
+  within the reorder timeout is from before it (written at once). An NDEATH first: known and offline, its ``seq``
+  from the next message. What every host
   drops (no ``seq``, an NDEATH without ``bdSeq``) syncs nothing.
 - **strict** from an NBIRTH on, exactly as ``strict``.
 - **holding** where strict would drop and ask for a rebirth (the reorder timeout; NDATA or DDATA from an offline edge

@@ -273,7 +273,7 @@ tested against Tahu's own classes. They hold as a plain subscriber and as primar
   only `seq` is outside, so a compressed birth would never pass.
 
 Messages held for a missing `seq` are in memory only: a crash or stop loses them (counted at a stop as
-`shutdown`), as in a Tahu host application.
+`shutdown`), as in a Tahu host application; `strict_passive` writes them at a stop (below), only a crash loses them.
 
 ### `strict_passive`: next to another host application that requests the rebirths
 
