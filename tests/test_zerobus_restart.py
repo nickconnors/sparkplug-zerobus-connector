@@ -4,6 +4,7 @@ writer, and the NBIRTH caller on the new writer; an acknowledged NBIRTH through 
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 
 import pytest
@@ -293,7 +294,7 @@ async def test_a_sparkplug_protocol_written_with_capitals_is_still_a_primary_hos
 @pytest.mark.parametrize("session_s, at_most", [(0.0, 8), (0.06, None)])
 async def test_the_reconnect_backoff_grows_unless_the_session_ran_a_while(monkeypatch, session_s, at_most):
     """A session that fails right after each connect (e.g. the broker refuses the STATE publish) backs off more each
-    time; one that ran for HEALTHY_SESSION_S starts the backoff again from the initial delay."""
+    time; one that ran for HEALTHY_SESSION_S is retried at once (FAST_RECONNECT_S), its backoff from the start."""
     connects = []
 
     class Flaky:
@@ -314,6 +315,7 @@ async def test_the_reconnect_backoff_grows_unless_the_session_ran_a_while(monkey
 
     monkeypatch.setattr(core_bridge, "create_protocol_client", lambda *a, **k: Flaky())
     monkeypatch.setattr(core_bridge, "HEALTHY_SESSION_S", 0.05)
+    monkeypatch.setattr(core_bridge, "FAST_RECONNECT_S", 0.01)
     bridge = core_bridge.Bridge({"sources": [{"name": "m", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883"}],
                                            "zerobus": {"enabled": False},
                                            "backpressure": {}})
@@ -325,6 +327,91 @@ async def test_the_reconnect_backoff_grows_unless_the_session_ran_a_while(monkey
         assert len(connects) <= at_most                    # 0.01, 0.02, 0.04, ... s apart
     else:
         assert len(connects) >= 5                          # every 0.06 + 0.01 s
+
+
+class BrokerRestart:
+    """A source whose first session lasts (healthy), then the broker is down for `down` connect attempts (refused at
+    once), then back: when the connector is back is when it starts receiving again."""
+    protocol_type, primary_host_id, endpoint = ProtocolType.SPARKPLUG, None, "mqtt://localhost:1883"
+
+    def __init__(self, down, session_s):
+        self.down, self.session_s, self.attempts, self.lost_at, self.back_at = down, session_s, 0, None, None
+
+    async def connect(self):
+        self.attempts += 1
+        if 1 < self.attempts <= 1 + self.down:
+            raise ConnectionRefusedError("broker down")
+
+    async def subscribe(self):
+        if self.attempts == 1:
+            await asyncio.sleep(self.session_s)
+            self.lost_at = time.monotonic()
+            raise ConnectionError("Disconnected during message iteration")
+        self.back_at = time.monotonic()
+        await asyncio.sleep(3600)
+
+    async def stop(self):
+        pass
+
+    async def disconnect(self):
+        pass
+
+
+def restart_bridge(monkeypatch, client, window_s=1.0):
+    monkeypatch.setattr(core_bridge, "create_protocol_client", lambda *a, **k: client)
+    monkeypatch.setattr(core_bridge, "HEALTHY_SESSION_S", 0.05)
+    monkeypatch.setattr(core_bridge, "FAST_RECONNECT_S", 0.01)
+    monkeypatch.setattr(core_bridge, "FAST_RECONNECT_WINDOW_S", window_s)
+    bridge = core_bridge.Bridge({"sources": [{"name": "m", "protocol": "sparkplug", "endpoint": "mqtt://localhost:1883"}],
+                                 "zerobus": {"enabled": False}, "backpressure": {}})
+    bridge.reconnect_initial_delay_sec, bridge.reconnect_multiplier, bridge.reconnect_max_delay_sec = 0.02, 2.0, 10.0
+    return bridge
+
+
+async def test_after_a_lasting_connection_is_lost_the_connector_is_back_as_soon_as_the_broker_is(monkeypatch):
+    """A broker restart: the edges birth as soon as their primary host is back; a plain subscriber on the doubling
+    backoff came back seconds after them and missed every birth (PLAN Phase 34). Retried at once for a while instead."""
+    client = BrokerRestart(down=8, session_s=0.1)
+    bridge = restart_bridge(monkeypatch, client)
+    await bridge.start()
+    try:
+        for _ in range(200):
+            if client.back_at is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert client.back_at is not None and client.back_at - client.lost_at < 0.5   # 9 tries 0.01 s apart, not 0.02 * 2**8
+    finally:
+        await bridge.stop()
+
+
+async def test_the_fast_retries_end_after_their_window_and_the_backoff_grows_again(monkeypatch):
+    client = BrokerRestart(down=10_000, session_s=0.1)                 # the broker stays down
+    bridge = restart_bridge(monkeypatch, client, window_s=0.2)
+    await bridge.start()
+    try:
+        await asyncio.sleep(0.1 + 0.2 + 0.05)
+        in_window = client.attempts
+        await asyncio.sleep(0.6)
+        assert in_window >= 8 and client.attempts - in_window <= 6     # 0.02, 0.04, 0.08, 0.16, 0.32 s apart
+    finally:
+        await bridge.stop()
+
+
+async def test_the_fast_retries_log_once_not_every_attempt(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="sparkplug_connector.core.bridge")
+    client = BrokerRestart(down=20, session_s=0.1)
+    bridge = restart_bridge(monkeypatch, client)
+    await bridge.start()
+    try:
+        for _ in range(200):
+            if client.back_at is not None:
+                break
+            await asyncio.sleep(0.01)
+        lines = [r.getMessage() for r in caplog.records if r.levelname in ("INFO", "WARNING", "ERROR")]
+        assert sum("broker down" in m for m in lines) == 1 and sum("Reconnecting" in m for m in lines) == 1, lines
+        assert any("✓ Connected" in m for m in lines[-3:])
+    finally:
+        await bridge.stop()
 
 
 async def test_the_bridge_stops_while_a_primary_host_waits_to_go_online(tmp_path):

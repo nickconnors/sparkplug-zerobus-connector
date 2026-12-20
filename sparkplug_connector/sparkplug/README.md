@@ -176,6 +176,12 @@ one with the same id fights over STATE, and two connectors with different ids wr
   `online_after_seconds` it reconnects with a new will and goes ONLINE; the edges rebirth and flush their
   history (flagged `isHistorical`).
 - **Start-up:** OFFLINE until the first Zerobus stream has opened, then ONLINE at once.
+- **MQTT connection lost** (an MQTT server restart, a network blip) after it had lasted a minute: the source
+  retries every 0.5 s for up to 2 minutes, then backs off (1 s doubling to 5 minutes); one that fails soon after each
+  connect (a refused login or subscribe) backs off from the first retry. Being back within moments matters for a
+  plain subscriber: the edges send their births as soon as their primary host is back, and births sent before the
+  source has subscribed again are missed for good unless it may ask for a rebirth (`strict` with NCMD rights does).
+  The first retry and why it failed are logged, the next ones at DEBUG.
 - **Zerobus stopped** (the web page's switch, or not started yet): OFFLINE at once, since nothing is
   written; ONLINE again `online_after_seconds` after it writes again. A batch sent but not acknowledged
   when it stopped is sent first by the next writer.

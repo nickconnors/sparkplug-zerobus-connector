@@ -38,6 +38,11 @@ PASSIVE_HEALTH = ('passive_hold_seconds', 'edge_nodes_synced', 'edge_nodes_stric
                   *PASSIVE_COUNTERS)
 
 HEALTHY_SESSION_S = 60.0   # a source connection that lasted this long starts its reconnect backoff again
+# ... and once lost (a broker restart, a network blip) it is retried this often for this long before the backoff:
+# the edges birth as soon as their primary host is back, and a plain subscriber still waiting on its backoff then
+# misses those births for good (nothing asks for them again without rebirth requests). A refused connect costs nothing.
+FAST_RECONNECT_S = 0.5
+FAST_RECONNECT_WINDOW_S = 120.0
 NBIRTH_SOURCES_KEPT = 10000   # NBIRTH msg_ids remembered with their source, for the NBIRTH callers (_owns_nbirth)
 # (an NBIRTH forgotten before Zerobus acknowledged it goes to the first caller on its writer: with sources sharing a
 # table, more than this many NBIRTHs awaiting Zerobus at once could send one to the other source's procedures)
@@ -496,12 +501,15 @@ class Bridge:
             client: Source client instance
         """
         reconnect_delay = self.reconnect_initial_delay_sec
+        fast_until = None           # monotonic: retried every FAST_RECONNECT_S until then (a lasting connection lost)
+        announced = quiet = False   # the fast retries announced once; after the first failed one, logged at DEBUG
 
         while not self._shutdown:
             connected_at = None
             try:
-                logger.info(f"[{source_name}] Connecting to {client.endpoint}...")
+                (logger.debug if quiet else logger.info)(f"[{source_name}] Connecting to {client.endpoint}...")
                 await client.connect()
+                announced = quiet = False
                 logger.info(f"[{source_name}] ✓ Connected")
                 self.mqtt_errors.pop(source_name, None)
                 connected_at = time.monotonic()
@@ -533,7 +541,7 @@ class Bridge:
                     # the client disconnected itself (a primary host going OFFLINE): it reconnects once allowed
                     logger.info(f"[{source_name}] disconnected by the connector ({e})")
                 else:
-                    logger.error(f"[{source_name}] Error: {e}")
+                    (logger.debug if quiet else logger.error)(f"[{source_name}] Error: {e}")
                     now = time.time()
                     since = (self.mqtt_errors.get(source_name) or {}).get('since', now)
                     self.mqtt_errors[source_name] = {'message': f"{type(e).__name__}: {e}", 'since': since, 'at': now}
@@ -548,15 +556,31 @@ class Bridge:
                 if not self.reconnect_enabled or self._shutdown:
                     break
 
-                # Exponential backoff with jitter; a connection that lasted starts it again (one failing right
-                # after each connect, e.g. a refused subscribe, backs off more each time)
+                # A connection that lasted, lost: retried every FAST_RECONNECT_S for FAST_RECONNECT_WINDOW_S (back
+                # within moments of the broker, before the edges' births), then the exponential backoff with jitter
+                # from its start. One failing right after each connect (e.g. a refused subscribe or rebirth request)
+                # backs off more each time.
                 if connected_at is not None and time.monotonic() - connected_at >= HEALTHY_SESSION_S:
                     reconnect_delay = self.reconnect_initial_delay_sec
+                    fast_until = time.monotonic() + FAST_RECONNECT_WINDOW_S
+                self.metrics['reconnections'] += 1
+                if fast_until is not None and time.monotonic() < fast_until:
+                    if not announced:
+                        (logger.info if requested else logger.warning)(
+                            f"[{source_name}] Reconnecting every {FAST_RECONNECT_S:g}s for up to "
+                            f"{FAST_RECONNECT_WINDOW_S:g}s, then backing off...")
+                        announced = True
+                    else:
+                        quiet = True        # the first retry and why it failed are logged; the next ones at DEBUG
+                    await asyncio.sleep(FAST_RECONNECT_S)
+                    continue
+                if fast_until is not None:
+                    logger.warning(f"[{source_name}] not reconnected within {FAST_RECONNECT_WINDOW_S:g}s: backing off")
+                    fast_until, announced, quiet = None, False, False
                 jitter = reconnect_delay * 0.1 * (2 * (time.time() % 1) - 0.5)
                 sleep_time = min(reconnect_delay + jitter, self.reconnect_max_delay_sec)
 
                 (logger.info if requested else logger.warning)(f"[{source_name}] Reconnecting in {sleep_time:.1f}s...")
-                self.metrics['reconnections'] += 1
 
                 await asyncio.sleep(sleep_time)
 
